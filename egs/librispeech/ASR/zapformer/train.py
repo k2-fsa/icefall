@@ -26,7 +26,7 @@ export CUDA_VISIBLE_DEVICES="0,1,2,3"
 # For non-streaming model training:
 ./zapformer/train.py \
   --world-size 4 \
-  --num-epochs 30 \
+  --num-real-epochs 30 \
   --start-epoch 1 \
   --use-fp16 1 \
   --exp-dir zapformer/exp \
@@ -36,7 +36,7 @@ export CUDA_VISIBLE_DEVICES="0,1,2,3"
 # For streaming model training:
 ./zapformer/train.py \
   --world-size 4 \
-  --num-epochs 30 \
+  --num-real-epochs 30 \
   --start-epoch 1 \
   --use-fp16 1 \
   --exp-dir zapformer/exp \
