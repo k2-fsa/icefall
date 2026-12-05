@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Combined CTC and RNN-T decoding script for models trained with train_at.py
+# Combined CTC and RNN-T decoding script for models trained with train_wds.py
 # (ATDataloader-based training).
 #
 # Supports a minimal set of decoding methods:
@@ -11,7 +11,7 @@
 #
 # Usage:
 #
-#   ./zapformer/decode_at.py \
+#   ./zapformer/decode_wds.py \
 #     --epoch 30 \
 #     --avg 15 \
 #     --use-averaged-model 1 \
@@ -50,7 +50,7 @@ from icefall.utils import (
     write_error_stats,
 )
 from ssentencepiece import Ssentencepiece
-from train_at import add_model_arguments, get_model, get_params
+from train_wds import add_model_arguments, get_model, get_params
 
 from icefall.checkpoint import (
     average_checkpoints,
@@ -186,6 +186,13 @@ def get_parser() -> argparse.ArgumentParser:
         type=int,
         default=42,
         help="The seed for the dataloader, for reproducibility.",
+    )
+
+    parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=16000,
+        help="Sample rate of the audio.",
     )
 
     add_model_arguments(parser)
@@ -524,8 +531,12 @@ def main():
 
     sp = Ssentencepiece(params.bpe_model)
     params.blank_id = sp.piece_to_id("<blk>")
-    params.sos_id = params.eos_id = sp.piece_to_id("<sos>")
-    params.vocab_size = sp.vocab_size()
+    if sp.piece_to_id("<sos/eos>") != sp.piece_to_id("<unk>"):
+        params.sos_id = params.eos_id = sp.piece_to_id("<sos/eos>")
+    else:
+        params.sos_id = sp.piece_to_id("<sos>")
+        params.eos_id = sp.piece_to_id("<eos>")
+    params.vocab_size = sp.get_piece_size()
 
     logging.info(params)
 

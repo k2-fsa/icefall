@@ -60,19 +60,22 @@ from pathlib import Path
 from shutil import copyfile
 from typing import Any, Dict, Optional, Tuple, Union
 
+import os
+import random
+import re
+import uuid
+from functools import partial
+
 import k2
-import sentencepiece as spm
 import torch
 import torch.multiprocessing as mp
 import torch.nn as nn
-from asr_datamodule import AsrDataModule, CommonVoice, LibriSpeech, GigaSpeech
+from atdataset import ATDataloader, Fbank
 from attention_decoder import AttentionDecoderModel
 from decoder import Decoder
 from joiner import Joiner
-from lhotse.cut import Cut, CutSet
-from lhotse.dataset.sampling.base import CutSampler
-from lhotse.utils import fix_random_seed
 from model import AsrModel
+from ssentencepiece import Ssentencepiece
 from scaled_muon import ScaledMuon
 
 
@@ -429,7 +432,109 @@ def get_parser():
         "--bpe-model",
         type=str,
         default="data/lang_bpe_500/bpe.model",
-        help="Path to the BPE model",
+        help="Path to the Ssentencepiece model",
+    )
+
+    parser.add_argument(
+        "--training-sets",
+        type=str,
+        nargs="+",
+        default=[],
+        help="ATDataloader training manifests (e.g. .lst files).",
+    )
+
+    parser.add_argument(
+        "--training-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Mux weights for --training-sets.",
+    )
+
+    parser.add_argument(
+        "--epoch-hours",
+        type=float,
+        default=None,
+        help="Hours of data per epoch; None means one pass over the data.",
+    )
+
+    parser.add_argument(
+        "--validation-sets",
+        type=str,
+        nargs="+",
+        default=[],
+        help="ATDataloader validation manifests.",
+    )
+
+    parser.add_argument(
+        "--validation-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Mux weights for --validation-sets.",
+    )
+
+    parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=600.0,
+        help="Maximum duration in seconds of the audio in a batch per GPU.",
+    )
+
+    parser.add_argument(
+        "--max-samples",
+        type=int,
+        default=1000,
+        help="Maximum number of samples in a batch per GPU.",
+    )
+
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=8,
+        help="Number of dataloader workers.",
+    )
+
+    parser.add_argument(
+        "--num-buckets",
+        type=int,
+        default=30,
+        help="Number of duration buckets in ATDataloader.",
+    )
+
+    parser.add_argument(
+        "--use-noise-augment",
+        type=str2bool,
+        default=False,
+        help="Whether to add noise augmentation.",
+    )
+
+    parser.add_argument(
+        "--noise-list",
+        type=str,
+        default=None,
+        help="Noise manifest used when --use-noise-augment is true.",
+    )
+
+    parser.add_argument(
+        "--use-speed-perturb",
+        type=str2bool,
+        default=False,
+        help="Whether to use speed perturbation.",
+    )
+
+    parser.add_argument(
+        "--use-volume-perturb",
+        type=str2bool,
+        default=False,
+        help="Whether to use volume perturbation.",
+    )
+
+    parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=16000,
+        help="Sample rate of the audio.",
     )
 
     parser.add_argument(
@@ -437,7 +542,7 @@ def get_parser():
     )
 
     parser.add_argument(
-        "--logical-lr", type=float, default=4.2-04, help="The base logical learning rate, the learning rate we would use for one second of data."
+        "--logical-lr", type=float, default=4.2e-04, help="The base logical learning rate, the learning rate we would use for one second of data."
     )
 
     parser.add_argument(
@@ -898,13 +1003,59 @@ def load_checkpoint_if_available(
     return saved_params
 
 
+def fix_random_seed(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    try:
+        import numpy as np
+
+        np.random.seed(seed % 2**32)
+    except ImportError:
+        pass
+
+
+def replace_punctuation_with_space(s: str) -> str:
+    return re.sub(r"[,\.?!\"，。？！“”：:、<>《》\[\]{}【】;；]", "", s)
+
+
+def _parse_float_list(s: Optional[str]) -> Optional[list]:
+    if s is None:
+        return None
+    ans = [float(x) for x in s.split(",")]
+    assert len(ans) > 0, s
+    return ans
+
+
+def filter_func(sample: Dict[str, Any], sp: Ssentencepiece, sample_rate: int) -> bool:
+    T = sample["audio"].size(1) / sample_rate  # in seconds
+    T = int(T * 100)  # in 10 ms units
+    T = ((T - 7) // 2 + 1) // 2
+    text = sample["text"]
+    tokens = sp.encode(text)
+    S = len(tokens)
+    # filter empty text, too short or too long text, and too long audio
+    if S == 0 or T - S <= 5 or T / S > 25:
+        return False
+    return True
+
+
+def map_func(sample: Dict[str, Any]) -> Dict[str, Any]:
+    text = replace_punctuation_with_space(sample["text"])
+    # remove extra spaces and strip leading/trailing spaces
+    text = re.sub(r"\s+", " ", text).strip()
+    # librispeech and gigaspeech have all upper-case letters, we convert them to lower-case letters.
+    if "librispeech/audios" in sample["__url__"] or "gigaspeech/audios" in sample["__url__"]:
+        text = text.lower()
+    sample["text"] = text
+    return sample
+
+
 def save_checkpoint(
     params: AttributeDict,
     model: Union[nn.Module, DDP],
     model_avg: Optional[nn.Module] = None,
     optimizer: Optional[torch.optim.Optimizer] = None,
     scheduler: Optional[SchedulerType] = None,
-    sampler: Optional[CutSampler] = None,
     scaler: Optional[GradScaler] = None,
     rank: int = 0,
 ) -> None:
@@ -919,8 +1070,6 @@ def save_checkpoint(
         The stored model averaged from the start of training.
       optimizer:
         The optimizer used in the training.
-      sampler:
-       The sampler for the training dataset.
       scaler:
         The scaler used for mix precision training.
     """
@@ -934,7 +1083,6 @@ def save_checkpoint(
         params=params,
         optimizer=optimizer,
         scheduler=scheduler,
-        sampler=sampler,
         scaler=scaler,
         rank=rank,
     )
@@ -952,7 +1100,7 @@ def save_checkpoint(
 def compute_loss(
     params: AttributeDict,
     model: Union[nn.Module, DDP],
-    sp: spm.SentencePieceProcessor,
+    sp: Ssentencepiece,
     batch: dict,
     is_training: bool,
     aux_loss_scale: float = 0.0,
@@ -967,25 +1115,23 @@ def compute_loss(
       model:
         The model for training. It is an instance of Zapformer in our case.
       batch:
-        A batch of data. See `lhotse.dataset.K2SpeechRecognitionDataset()`
-        for the content in it.
+        A batch of data from ATDataloader (keys: feature, feature_lens, text).
       is_training:
         True for training. False for validation. When it is True, this
         function enables autograd during computation; when it is False, it
         disables autograd.
     """
     device = model.device if isinstance(model, DDP) else next(model.parameters()).device
-    features = batch["inputs"]
+    features = batch["feature"]
     # at entry, features is (N, T, C)
     assert features.ndim == 3
     features = features.to(device)
 
-    supervisions = batch["supervisions"]
-    feature_lens = supervisions["num_frames"].to(device)
+    feature_lens = batch["feature_lens"].to(device)
 
     batch_idx_train = params.batch_idx_train
 
-    texts = batch["supervisions"]["text"]
+    texts = batch["text"]
     y = sp.encode(texts, out_type=int)
     y = k2.RaggedTensor(y)
 
@@ -1048,7 +1194,7 @@ def compute_loss(
 def compute_validation_loss(
     params: AttributeDict,
     model: Union[nn.Module, DDP],
-    sp: spm.SentencePieceProcessor,
+    sp: Ssentencepiece,
     valid_dl: torch.utils.data.DataLoader,
     world_size: int = 1,
 ) -> MetricsTracker:
@@ -1083,7 +1229,7 @@ def train_one_epoch(
     model: Union[nn.Module, DDP],
     optimizer: torch.optim.Optimizer,
     scheduler: SchedulerType,
-    sp: spm.SentencePieceProcessor,
+    sp: Ssentencepiece,
     train_dl: torch.utils.data.DataLoader,
     valid_dl: torch.utils.data.DataLoader,
     scaler: GradScaler,
@@ -1146,7 +1292,6 @@ def train_one_epoch(
             params=params,
             optimizer=optimizer,
             scheduler=scheduler,
-            sampler=train_dl.sampler,
             scaler=scaler,
             rank=0,
         )
@@ -1154,7 +1299,7 @@ def train_one_epoch(
     for batch_idx, batch in enumerate(train_dl):
 
         params.batch_idx_train += 1
-        batch_size = len(batch["supervisions"]["text"])
+        batch_size = len(batch["text"])
 
         try:
             with torch.amp.autocast('cuda',
@@ -1237,7 +1382,6 @@ def train_one_epoch(
                 params=params,
                 optimizer=optimizer,
                 scheduler=scheduler,
-                sampler=train_dl.sampler,
                 scaler=scaler,
                 rank=rank,
             )
@@ -1335,12 +1479,14 @@ def run(rank, world_size, args):
         device = torch.device("cuda", rank)
     logging.info(f"Device: {device}")
 
-    sp = spm.SentencePieceProcessor()
-    sp.load(params.bpe_model)
+    sp = Ssentencepiece(params.bpe_model)
 
-    # <blk> is defined in local/train_bpe_model.py
     params.blank_id = sp.piece_to_id("<blk>")
-    params.sos_id = params.eos_id = sp.piece_to_id("<sos/eos>")
+    if sp.piece_to_id("<sos/eos>") != sp.piece_to_id("<unk>"):
+        params.sos_id = params.eos_id = sp.piece_to_id("<sos/eos>")
+    else:
+        params.sos_id = sp.piece_to_id("<sos>")
+        params.eos_id = sp.piece_to_id("<eos>")
     params.vocab_size = sp.get_piece_size()
 
     if not params.use_transducer:
@@ -1438,6 +1584,20 @@ def run(rank, world_size, args):
         else:
             return 1.0
 
+    # With ATDataloader the number of batches per epoch is determined by
+    # --epoch-hours, so we measure it with num_copies=1.
+    train_dl = ATDataloader(
+        datasets=params.training_sets,
+        epoch_hours=params.epoch_hours,
+        max_duration=params.max_duration,
+        sample_rate=params.sample_rate,
+        max_samples=params.max_samples,
+        num_copies=1,
+        is_test=False,
+    )
+    params.batches_per_epoch = len(train_dl)
+    logging.info(f"Num batches per epoch = {params.batches_per_epoch}")
+
     scheduler = LambdaLRScheduler(optimizer,
                                   logical_func=progress_to_logical_lr_factor,
                                   physical_func=progress_to_physical_lr_factor,
@@ -1464,120 +1624,39 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    asr_datamodule = AsrDataModule(args)
+    global_rank = rank
+    training_sets = params.training_sets
+    training_weights = params.training_weights
+    validation_sets = params.validation_sets
+    validation_weights = params.validation_weights
 
-    librispeech = LibriSpeech(args.manifest_dir)
-    gigaspeech = GigaSpeech(args.manifest_dir)       # gigaspeech will only be used if the --use-giga=True option is set
-    commonvoice = CommonVoice(args.manifest_dir)   # commonvoice will only be used if the --use-cv=True option is set
+    feature_extractor = Fbank(
+        sample_rate=params.sample_rate,
+        n_mels=params.feature_dim,
+    )
+    _filter_func = partial(filter_func, sp=sp, sample_rate=params.sample_rate)
 
-    if params.full_libri:
-        train_cuts = librispeech.train_all_shuf_cuts()
-        # train_cuts_len = 960.0 * 3  # 960 hours times 3 for augmentation
-        train_cuts_len = 843723 # includes 3x speed perturbation
-
-        # previously we used the following code to load all training cuts,
-        # strictly speaking, shuffled training cuts should be used instead,
-        # but we leave the code here to demonstrate that there is an option
-        # like this to combine multiple cutsets
-
-        # train_cuts = librispeech.train_clean_100_cuts()
-        # train_cuts += librispeech.train_clean_360_cuts()
-        # train_cuts += librispeech.train_other_500_cuts()
-    else:
-        train_cuts = librispeech.train_clean_100_cuts()
-        train_cuts_len = 85617 # includes 3x speed perturbation
-
-    if params.use_giga or params.use_cv:
-        if params.libri_copies > 1:
-            train_cuts = train_cuts.repeat(params.libri_copies)
-            train_cuts_len = train_cuts_len * params.libri_copies
-        datasets_and_weights = [(train_cuts, train_cuts_len)]
-
-        if params.use_giga:
-            if params.full_libri:
-                gigaspeech_cuts = gigaspeech.train_XL_cuts()
-                gigaspeech_cuts_len = 8277188 # 10000.0
-            else:
-                gigaspeech_cuts = gigaspeech.train_S_cuts()  # e.g. for debugging
-                gigaspeech_cuts_len = 229394 # 250.0
-            datasets_and_weights.append((gigaspeech_cuts, gigaspeech_cuts_len))
-
-        if params.use_cv:
-            import re
-            def normalize_text(c):
-                c.supervisions[0].text = re.sub(r'[^\w\s]', '', c.supervisions[0].text).upper()
-                return c
-            commonvoice_cuts = commonvoice.train_cuts().map(normalize_text)
-            commonvoice_cuts_len = 1822817  #  2600.0
-            datasets_and_weights.append((commonvoice_cuts, commonvoice_cuts_len))
-
-        cuts, weights = zip(*datasets_and_weights)
-        train_cuts = CutSet.mux(*cuts, weights=weights)
-
-    def remove_short_and_long_utt(c: Cut):
-        # Keep only utterances with duration between 1 second and 20 seconds
-        #
-        # Caution: There is a reason to select 20.0 here. Please see
-        # ../local/display_manifest_statistics.py
-        #
-        # You should use ../local/display_manifest_statistics.py to get
-        # an utterance duration distribution for your dataset to select
-        # the threshold
-        if c.duration < 1.0 or c.duration > 20.0:
-            # logging.warning(
-            #     f"Exclude cut with ID {c.id} from training. Duration: {c.duration}"
-            # )
-            return False
-
-        # In pruned RNN-T, we require that T >= S
-        # where T is the number of feature frames after subsampling
-        # and S is the number of tokens in the utterance
-
-        # In ./zapformer.py, the conv module uses the following expression
-        # for subsampling
-        T = ((c.num_frames - 7) // 2 + 1) // 2
-        tokens = sp.encode(c.supervisions[0].text, out_type=str)
-
-        if T < len(tokens):
-            logging.warning(
-                f"Exclude cut with ID {c.id} from training. "
-                f"Number of frames (before subsampling): {c.num_frames}. "
-                f"Number of frames (after subsampling): {T}. "
-                f"Text: {c.supervisions[0].text}. "
-                f"Tokens: {tokens}. "
-                f"Number of tokens: {len(tokens)}"
-            )
-            return False
-
-        return True
-
-    train_cuts = train_cuts.filter(remove_short_and_long_utt)
-
-    if params.start_batch > 0 and checkpoints and "sampler" in checkpoints:
-        # We only load the sampler's state dict when it loads a checkpoint
-        # saved in the middle of an epoch
-        sampler_state_dict = checkpoints["sampler"]
-    else:
-        sampler_state_dict = None
-
-
-    valid_cuts = librispeech.dev_clean_cuts()
-    valid_cuts += librispeech.dev_other_cuts()
-    valid_dl = asr_datamodule.valid_dataloaders(valid_cuts)
-
-    if not params.print_diagnostics and False:
-        train_dl = asr_datamodule.train_dataloaders(
-            train_cuts,
-            num_copies=1,
-            seed=params.seed,
-            rank=rank,
-        )
-        scan_pessimistic_batches_for_oom(
-            model=model,
-            train_dl=train_dl,
-            optimizer=optimizer,
-            sp=sp,
-            params=params,
+    valid_dl = None
+    if validation_sets is not None and len(validation_sets) > 0:
+        valid_dl = ATDataloader(
+            datasets=validation_sets,
+            mux_weights=validation_weights,
+            max_duration=params.max_duration,
+            max_samples=params.max_samples,
+            feature_extractor=feature_extractor,
+            min_length=1.0,
+            max_length=20.0,
+            map_func=map_func,
+            filter_func=_filter_func,
+            sample_rate=params.sample_rate,
+            use_noise_augment=False,
+            noise_manifest=None,
+            use_speed_perturb=False,
+            use_volume_perturb=False,
+            is_test=False,
+            num_workers=params.num_workers,
+            seed=params.seed + 777,
+            num_buckets=params.num_buckets,
         )
 
     scaler = GradScaler(enabled=params.use_autocast, init_scale=1.0)
@@ -1596,18 +1675,28 @@ def run(rank, world_size, args):
 
         num_copies = copies_per_epoch[epoch - 1]
         logging.info(f"On epoch {epoch}, for dataloader: num_copies={num_copies}, this will affect num batches.")
-        train_dl = asr_datamodule.train_dataloaders(
-            train_cuts,
-            sampler_state_dict=sampler_state_dict,
+        train_dl = ATDataloader(
+            datasets=training_sets,
+            epoch_hours=params.epoch_hours,
+            mux_weights=training_weights,
+            max_duration=params.max_duration,
+            max_samples=params.max_samples,
+            feature_extractor=feature_extractor,
+            min_length=1.0,
+            max_length=30.0,
+            map_func=map_func,
+            filter_func=_filter_func,
+            sample_rate=params.sample_rate,
+            use_noise_augment=params.use_noise_augment,
+            noise_manifest=params.noise_list,
+            use_speed_perturb=params.use_speed_perturb,
+            use_volume_perturb=params.use_volume_perturb,
             num_copies=num_copies,
-            seed=params.seed + 500 * epoch,
-            rank=rank,
+            is_test=False,
+            num_workers=params.num_workers,
+            seed=params.seed + 500 * epoch + global_rank,
+            num_buckets=params.num_buckets,
         )
-
-        sampler_state_dict=None
-        # we don't do :
-        # train_dl.sampler.set_epoch(epoch)
-        # because we just created the sampler and its seed already depends on the epoch.
 
         (model.module if isinstance(model, DDP) else model).encoder.compute_projection_overlap(verbose=True)  # for diagnostics
 
@@ -1655,7 +1744,6 @@ def run(rank, world_size, args):
             model_avg=model_avg,
             optimizer=optimizer,
             scheduler=scheduler,
-            sampler=train_dl.sampler,
             scaler=scaler,
             rank=rank,
         )
@@ -1670,82 +1758,33 @@ def run(rank, world_size, args):
 def display_and_save_batch(
     batch: dict,
     params: AttributeDict,
-    sp: spm.SentencePieceProcessor,
+    sp: Ssentencepiece,
 ) -> None:
     """Display the batch statistics and save the batch into disk.
 
     Args:
       batch:
-        A batch of data. See `lhotse.dataset.K2SpeechRecognitionDataset()`
-        for the content in it.
+        A batch of data from ATDataloader (keys: feature, feature_lens, text).
       params:
         Parameters for training. See :func:`get_params`.
       sp:
         The BPE model.
     """
-    from lhotse.utils import uuid4
-
-    filename = f"{params.exp_dir}/batch-{uuid4()}.pt"
+    filename = f"{params.exp_dir}/batch-{uuid.uuid4()}.pt"
     logging.info(f"Saving batch to {filename}")
     torch.save(batch, filename)
 
-    supervisions = batch["supervisions"]
-    features = batch["inputs"]
+    features = batch["feature"]
 
     logging.info(f"features shape: {features.shape}")
 
-    y = sp.encode(supervisions["text"], out_type=int)
+    y = sp.encode(batch["text"], out_type=int)
     num_tokens = sum(len(i) for i in y)
     logging.info(f"num tokens: {num_tokens}")
 
 
-def scan_pessimistic_batches_for_oom(
-    model: Union[nn.Module, DDP],
-    train_dl: torch.utils.data.DataLoader,
-    optimizer: torch.optim.Optimizer,
-    sp: spm.SentencePieceProcessor,
-    params: AttributeDict,
-):
-    from lhotse.dataset import find_pessimistic_batches
-
-    logging.info(
-        "Sanity check -- see if any of the batches in epoch 1 would cause OOM."
-    )
-    batches, crit_values = find_pessimistic_batches(train_dl.sampler)
-    for criterion, cuts in batches.items():
-        batch = train_dl.dataset[cuts]
-        try:
-            with torch.amp.autocast('cuda',
-                enabled=params.use_autocast, dtype=params.dtype
-            ):
-                loss, _ = compute_loss(
-                    params=params,
-                    model=model,
-                    sp=sp,
-                    batch=batch,
-                    is_training=True,
-                )
-            loss.backward()
-            optimizer.zero_grad()
-        except Exception as e:
-            if "CUDA out of memory" in str(e):
-                logging.error(
-                    "Your GPU ran out of memory with the current "
-                    "max_duration setting. We recommend decreasing "
-                    "max_duration and trying again.\n"
-                    f"Failing criterion: {criterion} "
-                    f"(={crit_values[criterion]}) ..."
-                )
-            display_and_save_batch(batch, params=params, sp=sp)
-            raise
-        logging.info(
-            f"Maximum memory allocated so far is {torch.cuda.max_memory_allocated()//1000000}MB"
-        )
-
-
 def main():
     parser = get_parser()
-    AsrDataModule.add_arguments(parser)
     args = parser.parse_args()
     args.exp_dir = Path(args.exp_dir)
 
