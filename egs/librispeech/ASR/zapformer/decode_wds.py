@@ -195,6 +195,14 @@ def get_parser() -> argparse.ArgumentParser:
         help="Sample rate of the audio.",
     )
 
+    parser.add_argument(
+        "--lang",
+        type=str,
+        default="",
+        help="Language to condition on, e.g. 'lang_3'. Empty means unknown "
+        "(inject <lang_auto> and let the model identify it).",
+    )
+
     add_model_arguments(parser)
     return parser
 
@@ -302,6 +310,45 @@ def decode_filter_func(sample: Dict, sample_rate: int = 16000) -> bool:
     return True
 
 
+def _get_decode_lang_ids(params: AttributeDict, model, batch: dict, device) -> torch.Tensor:
+    """Build injection lang ids for decoding.
+
+    If ``params.lang`` is set, use that language for every utterance.
+    Otherwise (unknown language), inject ``<lang_auto>``.
+    """
+    n = batch["feature"].size(0)
+    if params.lang:
+        inject_id = params.lang_str_to_inject_id.get(
+            params.lang, params.lang_inject_other_id
+        )
+    else:
+        inject_id = params.lang_auto_id_inject
+    return torch.full((n,), inject_id, dtype=torch.long, device=device)
+
+
+def _split_lang_token(params: AttributeDict, hyp_tokens: List[List[int]]):
+    """Strip leading/trailing lang token from each hyp.
+
+    Returns (text_tokens, lang_inject_ids) where lang_inject_ids is the
+    predicted injection id per utterance (or None if no lang token found).
+    """
+    out_to_inject = params.lang_out_to_inject
+    texts = []
+    langs = []
+    for toks in hyp_tokens:
+        toks = list(toks)
+        lang_id = None
+        if toks and toks[0] in out_to_inject:
+            lang_id = out_to_inject[toks[0]]
+            toks = toks[1:]
+        elif toks and toks[-1] in out_to_inject:
+            lang_id = out_to_inject[toks[-1]]
+            toks = toks[:-1]
+        texts.append(toks)
+        langs.append(lang_id)
+    return texts, langs
+
+
 def decode_batch_rnnt(
     params: AttributeDict,
     model: nn.Module,
@@ -322,24 +369,32 @@ def decode_batch_rnnt(
             features, pad=(0, 0, 0, pad_len), value=LOG_EPS
         )
 
-    encoder_out, encoder_out_lens = model.forward_encoder(features, feature_lens)[0:2]
+    lang_ids = _get_decode_lang_ids(params, model, batch, device) if params.use_lid else None
+    encoder_out, encoder_out_lens = model.forward_encoder(
+        features, feature_lens, lang_ids=lang_ids
+    )[0:2]
 
     if params.decoding_method == "rnnt-greedy-search":
         hyp_tokens = greedy_search_batch(
             model=model, encoder_out=encoder_out, encoder_out_lens=encoder_out_lens
         )
-        hyps = [sp.decode(hyp).split() for hyp in hyp_tokens]
-        return {"rnnt-greedy-search": hyps}
+        name = "rnnt-greedy-search"
+    else:
+        assert params.decoding_method == "rnnt-modified-beam-search"
+        hyp_tokens = modified_beam_search(
+            model=model,
+            encoder_out=encoder_out,
+            encoder_out_lens=encoder_out_lens,
+            beam=params.beam_size,
+        )
+        name = f"rnnt-modified-beam-search_beam-{params.beam_size}"
 
-    assert params.decoding_method == "rnnt-modified-beam-search"
-    hyp_tokens = modified_beam_search(
-        model=model,
-        encoder_out=encoder_out,
-        encoder_out_lens=encoder_out_lens,
-        beam=params.beam_size,
-    )
+    if params.use_lid and params.lang_in_sequence:
+        hyp_tokens, pred_langs = _split_lang_token(params, hyp_tokens)
+    else:
+        pred_langs = [None] * len(hyp_tokens)
     hyps = [sp.decode(hyp).split() for hyp in hyp_tokens]
-    return {f"rnnt-modified-beam-search_beam-{params.beam_size}": hyps}
+    return {name: hyps}, pred_langs
 
 
 def decode_batch_ctc(
@@ -362,7 +417,10 @@ def decode_batch_ctc(
             features, pad=(0, 0, 0, pad_len), value=LOG_EPS
         )
 
-    encoder_out, encoder_out_lens = model.forward_encoder(features, feature_lens)[0:2]
+    lang_ids = _get_decode_lang_ids(params, model, batch, device) if params.use_lid else None
+    encoder_out, encoder_out_lens = model.forward_encoder(
+        features, feature_lens, lang_ids=lang_ids
+    )[0:2]
     ctc_output = model.ctc_output(encoder_out)
 
     if params.decoding_method == "ctc-greedy-search":
@@ -371,18 +429,23 @@ def decode_batch_ctc(
             encoder_out_lens=encoder_out_lens,
             blank_id=params.blank_id,
         )
-        hyps = [sp.decode(t).split() for t in token_ids]
-        return {"ctc-greedy-search": hyps}
+        name = "ctc-greedy-search"
+    else:
+        assert params.decoding_method == "ctc-prefix-beam-search"
+        token_ids = ctc_prefix_beam_search(
+            ctc_output=ctc_output,
+            encoder_out_lens=encoder_out_lens,
+            beam=params.beam_size,
+            blank_id=params.blank_id,
+        )
+        name = f"ctc-prefix-beam-search_beam-{params.beam_size}"
 
-    assert params.decoding_method == "ctc-prefix-beam-search"
-    token_ids = ctc_prefix_beam_search(
-        ctc_output=ctc_output,
-        encoder_out_lens=encoder_out_lens,
-        beam=params.beam_size,
-        blank_id=params.blank_id,
-    )
+    if params.use_lid and params.lang_in_sequence:
+        token_ids, pred_langs = _split_lang_token(params, token_ids)
+    else:
+        pred_langs = [None] * len(token_ids)
     hyps = [sp.decode(t).split() for t in token_ids]
-    return {f"ctc-prefix-beam-search_beam-{params.beam_size}": hyps}
+    return {name: hyps}, pred_langs
 
 
 def decode_dataset(
@@ -391,6 +454,7 @@ def decode_dataset(
     model: nn.Module,
     sp: Ssentencepiece,
     decode_fn,
+    test_set_name: str = "test",
 ) -> Dict[str, List[Tuple[str, List[str], List[str]]]]:
     num_cuts = 0
     try:
@@ -399,18 +463,21 @@ def decode_dataset(
         num_batches = "?"
 
     results = defaultdict(list)
+    lang_results = defaultdict(list)
     log_interval = 20
 
     for batch_idx, batch in enumerate(dl):
         texts = batch["text"]
         cut_ids = batch.get("ids", list(range(len(texts))))
 
-        hyps_dict = decode_fn(params=params, model=model, sp=sp, batch=batch)
+        hyps_dict, pred_langs = decode_fn(params=params, model=model, sp=sp, batch=batch)
 
         for name, hyps in hyps_dict.items():
             this_batch = []
             assert len(hyps) == len(texts)
-            for cut_id, hyp_words, ref_text in zip(cut_ids, hyps, texts):
+            for cut_id, hyp_words, ref_text, pred_lang in zip(
+                cut_ids, hyps, texts, pred_langs
+            ):
                 ref_words = ref_text.strip()
                 hyp_words = " ".join(hyp_words).strip()
 
@@ -423,12 +490,20 @@ def decode_dataset(
                 hyp_words = tokenize_by_cjk_char(hyp_words.lower())
 
                 this_batch.append((cut_id, ref_words, hyp_words))
+                lang_results[name].append((cut_id, pred_lang))
             results[name].extend(this_batch)
 
         num_cuts += len(texts)
         if batch_idx % log_interval == 0:
             batch_str = f"{batch_idx}/{num_batches}"
             logging.info(f"batch {batch_str}, cuts processed until now is {num_cuts}")
+
+    if params.use_lid:
+        for name, items in lang_results.items():
+            fn = params.res_dir / f"lang-{test_set_name}-{name}-{params.suffix}.txt"
+            with open(fn, "w", encoding="utf8") as fd:
+                for cut_id, lang in items:
+                    fd.write(f"{cut_id} {lang}\n")
 
     return results
 
@@ -538,6 +613,27 @@ def main():
         params.eos_id = sp.piece_to_id("<eos>")
     params.vocab_size = sp.get_piece_size()
 
+    if params.use_lid:
+        assert params.num_langs > 0, "num_langs must be > 0 when use_lid is True"
+        assert (
+            params.num_inject_langs == params.num_langs + 2
+        ), f"num_inject_langs == num_langs + 2, got {params.num_inject_langs} vs {params.num_langs}"
+        bpe_size = sp.get_piece_size()
+        params.lang_auto_id = bpe_size
+        head_start = bpe_size + 1
+        params.lang_other_id = bpe_size + 1 + params.num_langs
+        params.vocab_size = bpe_size + params.num_langs + 2
+        params.lang_str_to_inject_id = {
+            f"lang_{i}": i for i in range(params.num_langs)
+        }
+        params.lang_inject_other_id = params.num_langs
+        params.lang_auto_id_inject = params.num_langs + 1
+        # Map output lang token id -> injection id (head i -> i, other -> num_langs)
+        params.lang_out_to_inject = {
+            head_start + i: i for i in range(params.num_langs)
+        }
+        params.lang_out_to_inject[params.lang_other_id] = params.num_langs
+
     logging.info(params)
 
     logging.info("About to create model")
@@ -596,6 +692,7 @@ def main():
             model=model,
             sp=sp,
             decode_fn=decode_fn,
+            test_set_name=test_set_name,
         )
 
         save_asr_output(

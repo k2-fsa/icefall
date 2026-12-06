@@ -103,6 +103,8 @@ class Zapformer(EncoderInterface):
         causal: bool = False,
         chunk_size: Tuple[int] = [-1],
         left_context_frames: Tuple[int] = [-1],
+        lang_dim: int = 0,
+        lang_inject_stacks: Tuple[int] = (),
     ) -> None:
         super(Zapformer, self).__init__()
 
@@ -188,6 +190,17 @@ class Zapformer(EncoderInterface):
 
         self.out_norm = RmsNorm()
 
+        self.lang_inject_stacks = lang_inject_stacks
+        if lang_inject_stacks:
+            assert lang_dim > 0
+            lang_projs = {}
+            for i in lang_inject_stacks:
+                stack_dim = downsampling_factor[i] * encoder_dim[i]
+                lang_projs[str(i)] = nn.Linear(lang_dim, stack_dim, bias=False)
+            self.lang_projs = nn.ModuleDict(lang_projs)
+        else:
+            self.lang_projs = nn.ModuleDict()
+
 
     def get_chunk_info(self) -> Tuple[int, int]:
         """
@@ -223,6 +236,7 @@ class Zapformer(EncoderInterface):
         x_lens: Tensor,
         src_key_padding_mask: Optional[Tensor] = None,
         aux_loss_scale: float = 0.0,
+        lang_emb: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
         """
         Args:
@@ -269,6 +283,9 @@ class Zapformer(EncoderInterface):
         for i, module in enumerate(self.encoders):
             ds = self.downsampling_factor[i]
             x = downsample_by(x, ds)
+            if lang_emb is not None and str(i) in self.lang_projs:
+                # lang_emb: (N, lang_dim) -> (N, stack_dim) -> (1, N, stack_dim) broadcast to (T, N, stack_dim)
+                x = x + self.lang_projs[str(i)](lang_emb).unsqueeze(0)
             T = x.shape[0]
             x = module(
                 x,

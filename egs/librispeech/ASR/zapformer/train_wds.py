@@ -58,7 +58,7 @@ import warnings
 import math
 from pathlib import Path
 from shutil import copyfile
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import os
 import random
@@ -341,6 +341,86 @@ def add_model_arguments(parser: argparse.ArgumentParser):
         help="If True, use attention-decoder head.",
     )
 
+    parser.add_argument(
+        "--use-lid",
+        type=str2bool,
+        default=False,
+        help="If True, enable language identification / conditioning features.",
+    )
+
+    parser.add_argument(
+        "--num-langs",
+        type=int,
+        default=0,
+        help="Number of head languages (output lang tokens + other). "
+        "Must be > 0 when --use-lid is True.",
+    )
+
+    parser.add_argument(
+        "--num-inject-langs",
+        type=int,
+        default=0,
+        help="Number of language injection IDs (num_langs + <lang_other> + <lang_auto> = num_langs + 2). "
+        "Used to size the shared lang embedding.",
+    )
+
+    parser.add_argument(
+        "--lang-dim",
+        type=int,
+        default=64,
+        help="Dimension of the shared language embedding.",
+    )
+
+    parser.add_argument(
+        "--lang-inject-stacks",
+        type=str,
+        default="",
+        help="Comma-separated stack indices to inject lang embedding, e.g. '0,1'. Empty means no injection.",
+    )
+
+    parser.add_argument(
+        "--lang-cond-joiner",
+        type=str2bool,
+        default=False,
+        help="If True, inject lang embedding into the joiner.",
+    )
+
+    parser.add_argument(
+        "--use-lid-head",
+        type=str2bool,
+        default=False,
+        help="If True, add an independent LID classification head (ablation alternative to sequence token).",
+    )
+
+    parser.add_argument(
+        "--lid-loss-scale",
+        type=float,
+        default=0.1,
+        help="Weight of the LID head CE loss.",
+    )
+
+    parser.add_argument(
+        "--lang-in-sequence",
+        type=str2bool,
+        default=True,
+        help="If True, prepend the lang token to the target sequence.",
+    )
+
+    parser.add_argument(
+        "--lang-token-position",
+        type=str,
+        default="begin",
+        choices=["begin", "end"],
+        help="Where to place the lang token in the target sequence.",
+    )
+
+    parser.add_argument(
+        "--p-auto",
+        type=float,
+        default=0.2,
+        help="Per-sample probability of replacing the real lang id with <lang_auto> at injection time.",
+    )
+
 
 def get_parser():
     parser = argparse.ArgumentParser(
@@ -491,7 +571,7 @@ def get_parser():
     parser.add_argument(
         "--num-workers",
         type=int,
-        default=8,
+        default=4,
         help="Number of dataloader workers.",
     )
 
@@ -505,7 +585,7 @@ def get_parser():
     parser.add_argument(
         "--use-noise-augment",
         type=str2bool,
-        default=False,
+        default=True,
         help="Whether to add noise augmentation.",
     )
 
@@ -519,14 +599,14 @@ def get_parser():
     parser.add_argument(
         "--use-speed-perturb",
         type=str2bool,
-        default=False,
+        default=True,
         help="Whether to use speed perturbation.",
     )
 
     parser.add_argument(
         "--use-volume-perturb",
         type=str2bool,
-        default=False,
+        default=True,
         help="Whether to use volume perturbation.",
     )
 
@@ -635,7 +715,7 @@ def get_parser():
     parser.add_argument(
         "--save-every-n",
         type=int,
-        default=4000,
+        default=10000,
         help="""Save checkpoint after processing this number of batches"
         periodically. We save checkpoint to exp-dir/ whenever
         params.batch_idx_train % save_every_n == 0. The checkpoint filename
@@ -648,7 +728,7 @@ def get_parser():
     parser.add_argument(
         "--keep-last-k",
         type=int,
-        default=30,
+        default=50,
         help="""Only keep this number of checkpoints on disk.
         For instance, if it is 3, there are only 3 checkpoints
         in the exp-dir with filenames `checkpoint-xxx.pt`.
@@ -855,6 +935,8 @@ def get_encoder_model(params: AttributeDict) -> nn.Module:
         causal=params.causal,
         chunk_size=lookup(params, "chunk_size"),
         left_context_frames=lookup(params, "left_context_frames"),
+        lang_dim=params.lang_dim if params.use_lid else 0,
+        lang_inject_stacks=tuple(params.lang_inject_stacks) if params.use_lid else (),
     )
     return encoder
 
@@ -876,6 +958,8 @@ def get_joiner_model(params: AttributeDict) -> nn.Module:
         decoder_dim=lookup(params, "decoder_dim"),
         joiner_dim=lookup(params, "joiner_dim"),
         vocab_size=params.vocab_size,
+        lang_dim=params.lang_dim if params.use_lid else 0,
+        lang_cond_joiner=params.lang_cond_joiner if params.use_lid else False,
     )
     return joiner
 
@@ -933,6 +1017,12 @@ def get_model(params: AttributeDict) -> nn.Module:
         use_transducer=params.use_transducer,
         use_ctc=params.use_ctc,
         use_attention_decoder=params.use_attention_decoder,
+        use_lid=params.use_lid,
+        num_inject_langs=params.num_inject_langs if params.use_lid else 0,
+        num_langs=params.num_langs if params.use_lid else 0,
+        lang_dim=params.lang_dim,
+        use_lid_head=params.use_lid_head if params.use_lid else False,
+        lid_loss_scale=params.lid_loss_scale,
     )
     return model
 
@@ -1040,7 +1130,7 @@ def filter_func(sample: Dict[str, Any], sp: Ssentencepiece, sample_rate: int) ->
 
 
 def map_func(sample: Dict[str, Any]) -> Dict[str, Any]:
-    text = replace_punctuation_with_space(sample["text"])
+    # text = replace_punctuation_with_space(sample["text"])
     # remove extra spaces and strip leading/trailing spaces
     text = re.sub(r"\s+", " ", text).strip()
     # librispeech and gigaspeech have all upper-case letters, we convert them to lower-case letters.
@@ -1097,6 +1187,30 @@ def save_checkpoint(
 
 
 
+def _get_lang_inject_ids(params: AttributeDict, batch: dict) -> Tensor:
+    """Map batch language labels to injection ids."""
+    lang_map = params.lang_str_to_inject_id
+    default_id = params.lang_inject_other_id
+    langs = batch["lang"]
+    return torch.tensor(
+        [lang_map.get(lang, default_id) for lang in langs], dtype=torch.long
+    )
+
+
+def _prepend_lang_token(params: AttributeDict, y: List[List[int]], batch: dict) -> List[List[int]]:
+    """Insert the lang output token at begin/end of each target sequence."""
+    lang_map = params.lang_str_to_output_id
+    default_id = params.lang_other_id
+    out = []
+    for tokens, lang in zip(y, batch["lang"]):
+        lang_token = lang_map.get(lang, default_id)
+        if params.lang_token_position == "begin":
+            out.append([lang_token] + list(tokens))
+        else:
+            out.append(list(tokens) + [lang_token])
+    return out
+
+
 def compute_loss(
     params: AttributeDict,
     model: Union[nn.Module, DDP],
@@ -1133,6 +1247,20 @@ def compute_loss(
 
     texts = batch["text"]
     y = sp.encode(texts, out_type=int)
+
+    lang_ids = None
+    if params.use_lid:
+        # lang_ids: injection ids (0..num_langs-1 head, num_langs=<lang_other>, num_langs+1=<lang_auto>)
+        lang_ids = _get_lang_inject_ids(params, batch)
+        if is_training and params.p_auto > 0:
+            # per-sample Bernoulli replacement with <lang_auto>
+            auto_mask = torch.rand(lang_ids.size(0)) < params.p_auto
+            lang_ids = lang_ids.clone()
+            lang_ids[auto_mask] = params.lang_auto_id_inject
+        lang_ids = lang_ids.to(device)
+        if params.lang_in_sequence:
+            y = _prepend_lang_token(params, y, batch)
+
     y = k2.RaggedTensor(y)
 
     if specaug is not None:
@@ -1140,7 +1268,7 @@ def compute_loss(
             features = specaug(features.to(torch.float), feature_lens)
 
     with torch.set_grad_enabled(is_training):
-        simple_loss, pruned_loss, ctc_loss, attention_decoder_loss = model(
+        simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, lid_loss = model(
             x=features,
             x_lens=feature_lens,
             y=y,
@@ -1148,6 +1276,7 @@ def compute_loss(
             am_scale=params.am_scale,
             lm_scale=params.lm_scale,
             aux_loss_scale=aux_loss_scale,
+            lang_ids=lang_ids,
         )
 
         loss = 0.0
@@ -1170,6 +1299,9 @@ def compute_loss(
         if params.use_attention_decoder:
             loss += params.attention_decoder_loss_scale * attention_decoder_loss
 
+        if params.use_lid_head:
+            loss += params.lid_loss_scale * lid_loss
+
     assert loss.requires_grad == is_training
 
     info = MetricsTracker()
@@ -1187,6 +1319,8 @@ def compute_loss(
         info["ctc_loss"] = ctc_loss.detach().cpu().item()
     if params.use_attention_decoder:
         info["attn_decoder_loss"] = attention_decoder_loss.detach().cpu().item()
+    if params.use_lid_head:
+        info["lid_loss"] = lid_loss.detach().cpu().item()
 
     return loss, info
 
@@ -1488,6 +1622,33 @@ def run(rank, world_size, args):
         params.sos_id = sp.piece_to_id("<sos>")
         params.eos_id = sp.piece_to_id("<eos>")
     params.vocab_size = sp.get_piece_size()
+
+    if params.use_lid:
+        assert params.num_langs > 0, "num_langs must be > 0 when use_lid is True"
+        assert (
+            params.num_inject_langs == params.num_langs + 2
+        ), f"num_inject_langs == num_langs + 2, got {params.num_inject_langs} vs {params.num_langs}"
+
+        # Token layout appended after the BPE vocab (contiguous):
+        #   <lang_auto>, <lang_00>, ..., <lang_{N-1}>, <lang_other>
+        bpe_size = sp.get_piece_size()
+        params.lang_auto_id = bpe_size
+        head_start = bpe_size + 1
+        params.lang_other_id = bpe_size + 1 + params.num_langs  # last token
+        # vocab now includes: N head + <lang_other> + <lang_auto>
+        params.vocab_size = bpe_size + params.num_langs + 2
+
+        # Injection id: 0..N-1 head, N = other, N+1 = auto
+        params.lang_str_to_inject_id = {
+            f"lang_{i}": i for i in range(params.num_langs)
+        }
+        params.lang_inject_other_id = params.num_langs
+        # Output id (sequence token): head i -> head_start + i, other -> lang_other_id
+        params.lang_str_to_output_id = {
+            f"lang_{i}": head_start + i for i in range(params.num_langs)
+        }
+        # Backward-compatible aliases used by helpers
+        params.lang_auto_id_inject = params.num_langs + 1
 
     if not params.use_transducer:
         if not params.use_attention_decoder:

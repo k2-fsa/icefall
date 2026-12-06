@@ -26,6 +26,8 @@ class Joiner(nn.Module):
         decoder_dim: int,
         joiner_dim: int,
         vocab_size: int,
+        lang_dim: int = 0,
+        lang_cond_joiner: bool = False,
     ):
         super().__init__()
 
@@ -33,11 +35,17 @@ class Joiner(nn.Module):
         self.decoder_proj = ScaledLinear(decoder_dim, joiner_dim, initial_scale=0.25)
         self.output_linear = nn.Linear(joiner_dim, vocab_size)
 
+        self.lang_cond_joiner = lang_cond_joiner
+        if lang_cond_joiner:
+            assert lang_dim > 0
+            self.lang_proj = ScaledLinear(lang_dim, joiner_dim, initial_scale=0.25)
+
     def forward(
         self,
         encoder_out: torch.Tensor,
         decoder_out: torch.Tensor,
         project_input: bool = True,
+        lang_emb: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -49,6 +57,8 @@ class Joiner(nn.Module):
             If true, apply input projections encoder_proj and decoder_proj.
             If this is false, it is the user's responsibility to do this
             manually.
+          lang_emb:
+            Language embedding of shape (N, lang_dim). Used when lang_cond_joiner=True.
         Returns:
           Return a tensor of shape (N, T, s_range, C).
         """
@@ -61,6 +71,15 @@ class Joiner(nn.Module):
             logit = self.encoder_proj(encoder_out) + self.decoder_proj(decoder_out)
         else:
             logit = encoder_out + decoder_out
+
+        if self.lang_cond_joiner and lang_emb is not None:
+            # lang_emb: (N, lang_dim) -> (N, joiner_dim) -> broadcast to (N, T, s_range, joiner_dim)
+            lang_bias = self.lang_proj(lang_emb)
+            if logit.ndim == 4:
+                lang_bias = lang_bias[:, None, None, :]
+            elif logit.ndim == 3:
+                lang_bias = lang_bias[:, None, :]
+            logit = logit + lang_bias
 
         # the scale of 2.0 is arbitrary, it is intended to modulate the speed at which joiner.output_linear trains,
         # make it train faster by reducing its scale.
