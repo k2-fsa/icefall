@@ -132,7 +132,7 @@ class NgramLm:
         next_costs = []
         for s, c in zip(states, costs):
             ns, nc = self._get_next_state_and_cost_without_backoff(s, label)
-            if ns:
+            if ns is not None:
                 next_states.append(ns)
                 next_costs.append(c + nc)
 
