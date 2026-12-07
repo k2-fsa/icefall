@@ -74,6 +74,16 @@ if [ $stage -le 1 ] && [ $stop_stage -ge 1 ]; then
     lhotse prepare baker-zh $dl_dir/BZNSYP data/manifests
     touch data/manifests/.baker-zh.done
   fi
+
+  # Lhotse 2.0 changed the Baker-zh manifest prefix from "baker_zh" to
+  # "baker-zh". Keep the names expected by this recipe for either version.
+  for manifest in recordings supervisions; do
+    new_name=data/manifests/baker-zh_${manifest}_all.jsonl.gz
+    old_name=data/manifests/baker_zh_${manifest}_all.jsonl.gz
+    if [ -e "$new_name" ] && [ ! -e "$old_name" ]; then
+      mv "$new_name" "$old_name"
+    fi
+  done
 fi
 
 if [ $stage -le 2 ] && [ $stop_stage -ge 2 ]; then
