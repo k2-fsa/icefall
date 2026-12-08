@@ -66,6 +66,8 @@ import re
 import uuid
 from functools import partial
 
+from tqdm import tqdm
+
 import k2
 import torch
 import torch.multiprocessing as mp
@@ -470,16 +472,6 @@ def get_parser():
     )
 
     parser.add_argument(
-        "--batches-per-epoch",
-        type=int,
-        default=2200,
-        help="Assumed number of batches per epoch for purposes of setting learning rate; only "
-        "makes a difference during the first batch, after which an observed value is used.  This "
-        "is the num batches where num_copies==1, i.e. on the first epoch"
-    )
-
-
-    parser.add_argument(
         "--start-epoch",
         type=int,
         default=1,
@@ -820,7 +812,7 @@ def get_params() -> AttributeDict:
             "batch_idx_train": 0,
             "log_interval": 50,
             "reset_interval": 200,
-            "valid_interval": 10000,
+            "valid_interval": 20000,
             # parameters for zapformer
             "feature_dim": 80,
             "subsampling_factor": 4,  # not passed in, this is fixed.
@@ -1121,10 +1113,16 @@ def filter_func(sample: Dict[str, Any], sp: Ssentencepiece, sample_rate: int) ->
     T = int(T * 100)  # in 10 ms units
     T = ((T - 7) // 2 + 1) // 2
     text = sample["text"]
-    tokens = sp.encode(text)
+    tokens = sp.encode(text, out_type=str)
     S = len(tokens)
     # filter empty text, too short or too long text, and too long audio
     if S == 0 or T - S <= 5 or T / S > 25:
+        # print(f"Filtering out sample with T={T}, S={S}, text={text}, tokens={tokens}")
+        return False
+    num_repeats = sum( [ a == b for a, b in zip(tokens[1:], tokens[:-1])  ] )
+    min_T = len(tokens) + num_repeats
+    if T < min_T:
+        # print(f"Filtering out sample with T={T}, S={S}, text={text}, tokens={tokens}, min_T={min_T}")
         return False
     return True
 
@@ -1132,10 +1130,10 @@ def filter_func(sample: Dict[str, Any], sp: Ssentencepiece, sample_rate: int) ->
 def map_func(sample: Dict[str, Any]) -> Dict[str, Any]:
     # text = replace_punctuation_with_space(sample["text"])
     # remove extra spaces and strip leading/trailing spaces
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", sample["text"]).strip()
     # librispeech and gigaspeech have all upper-case letters, we convert them to lower-case letters.
-    if "librispeech/audios" in sample["__url__"] or "gigaspeech/audios" in sample["__url__"]:
-        text = text.lower()
+    # if "librispeech/audios" in sample["__url__"] or "gigaspeech/audios" in sample["__url__"]:
+    #     text = text.lower()
     sample["text"] = text
     return sample
 
@@ -1430,7 +1428,15 @@ def train_one_epoch(
             rank=0,
         )
 
-    for batch_idx, batch in enumerate(train_dl):
+    for batch_idx, batch in enumerate(
+        tqdm(
+            train_dl,
+            total=len(train_dl),
+            desc=f"epoch {params.cur_epoch}",
+            dynamic_ncols=True,
+            disable=(rank != 0),
+        )
+    ):
 
         params.batch_idx_train += 1
         batch_size = len(batch["text"])
@@ -1552,7 +1558,7 @@ def train_one_epoch(
                 if params.use_autocast:
                     tb_writer.add_scalar("train/grad_scale", cur_grad_scale, params.batch_idx_train)
 
-        if batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
+        if batch_idx > 0 and batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
             logging.info("Computing validation loss")
             valid_info = compute_validation_loss(
                 params=params,
@@ -1698,8 +1704,6 @@ def run(rank, world_size, args):
         logging.info("Using DDP")
         model = DDP(model, device_ids=[rank], find_unused_parameters=True)
 
-
-
     optimizer = ScaledMuon(
         model.parameters(),
         lr=params.physical_lr,
@@ -1710,8 +1714,6 @@ def run(rank, world_size, args):
         group["base_physical_lr"] = params.physical_lr * lr_factor
         group["base_logical_lr"] = params.logical_lr * lr_factor
         group["max_data_per_update"] = params.max_seconds_per_update
-
-
 
     if True:
         # Work out copies_per_epoch
