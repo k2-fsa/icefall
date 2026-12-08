@@ -18,8 +18,9 @@
 import logging
 import math
 import copy
-import random
 from typing import Optional, Tuple, Union, Any
+
+from diag_log import diag_log_gate
 
 import k2
 import torch
@@ -104,7 +105,7 @@ class WithLoss(torch.autograd.Function):
     def forward(ctx, x: Tensor, y: Tensor, name: str):
         ctx.y_shape = y.shape
         ctx.dtype = y.dtype
-        if random.random() < 0.002 and name is not None:
+        if diag_log_gate(0.002) and name is not None:
             loss_sum = y.sum().item()
             logging.info(f"WithLoss: name={name}, loss-sum={loss_sum:.3e}")
         return x

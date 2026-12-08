@@ -106,7 +106,7 @@ from icefall.checkpoint import (
     update_averaged_model,
 )
 import torch.distributed as dist
-from icefall.dist import cleanup_dist, setup_dist
+from icefall.dist import cleanup_dist
 from icefall.env import get_env_info
 from icefall.err import raise_grad_scale_is_too_small_error
 from alternating_spec_augment import AlternatingSpecAugment
@@ -118,6 +118,10 @@ from icefall.utils import (
     setup_logger,
     str2bool,
 )
+try:
+    from icefall.utils import dist_barrier
+except ImportError:
+    pass
 
 
 def set_batch_count(model: Union[nn.Module, DDP], batch_count: float) -> None:
@@ -424,23 +428,57 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     )
 
 
+def _env_int(name: str, default: Optional[int] = None) -> Optional[int]:
+    """Return the integer value of environment variable `name`, or `default`
+    when `name` is unset (or empty)."""
+    v = os.environ.get(name)
+    return default if v is None or v == "" else int(v)
+
+
 def get_parser():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
 
     parser.add_argument(
+        "--master-addr",
+        type=str,
+        default=os.environ.get("MASTER_ADDR", None),
+        help="Master node address for DDP training (used in multi-machine setup). "
+        "Default: $MASTER_ADDR if set.",
+    )
+
+    parser.add_argument(
+        "--local-rank-start",
+        type=int,
+        default=_env_int("LOCAL_RANK_START", 0),
+        help="""Start rank of processes on the current machine, used in multi-machine
+        setup, e.g., 0 for first machine, 8 for second).
+        Default: $LOCAL_RANK_START if set, else 0.""",
+    )
+
+    parser.add_argument(
+        "--local-world-size",
+        type=int,
+        default=_env_int("LOCAL_WORLD_SIZE"),
+        help="""Number of processes (GPUs) on the current machine, used in
+        multi-machine setup. Default: $LOCAL_WORLD_SIZE if set, else --world-size.""",
+    )
+
+    parser.add_argument(
         "--world-size",
         type=int,
-        default=1,
-        help="Number of GPUs for DDP training.",
+        default=_env_int("WORLD_SIZE", 1),
+        help="Number of GPUs for DDP training. "
+        "Default: $WORLD_SIZE if set, else 1.",
     )
 
     parser.add_argument(
         "--master-port",
         type=int,
-        default=12354,
-        help="Master port to use for DDP training.",
+        default=_env_int("MASTER_PORT", 12354),
+        help="Master port to use for DDP training. "
+        "Default: $MASTER_PORT if set, else 12354.",
     )
 
     parser.add_argument(
@@ -1585,18 +1623,43 @@ def train_one_epoch(
         params.best_train_loss = params.train_loss
 
 
-def run(rank, world_size, args):
+def setup_dist_for_multinode(
+    global_rank: int,
+    world_size: int,
+    master_port: int,
+    master_addr: Optional[str] = None,
+) -> None:
+    if "MASTER_ADDR" not in os.environ:
+        os.environ["MASTER_ADDR"] = (
+            "localhost" if master_addr is None else str(master_addr)
+        )
+    if "MASTER_PORT" not in os.environ:
+        os.environ["MASTER_PORT"] = str(master_port)
+
+    os.environ["RANK"] = str(global_rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    dist.init_process_group("nccl", rank=global_rank, world_size=world_size)
+
+    if torch.cuda.is_available():
+        torch.cuda.set_device(global_rank % torch.cuda.device_count())
+
+
+def run(local_rank, world_size, args):
     """
     Args:
-      rank:
-        It is a value between 0 and `world_size-1`, which is
-        passed automatically by `mp.spawn()` in :func:`main`.
-        The node with rank 0 is responsible for saving checkpoint.
+      local_rank:
+        Rank of the process on the current node, passed by `mp.spawn()`.
       world_size:
-        Number of GPUs for DDP training.
+        Total number of GPUs/processes over all nodes for DDP training.
       args:
         The return value of get_parser().parse_args()
     """
+    global_rank = args.local_rank_start + local_rank
+    os.environ["LOCAL_RANK"] = str(local_rank)
+    os.environ["RANK"] = str(global_rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
     params = get_params()
     params.update(vars(args))
 
@@ -1604,19 +1667,28 @@ def run(rank, world_size, args):
     fix_random_seed(params.seed)
 
     if world_size > 1:
-        setup_dist(rank, world_size, params.master_port)
+        setup_dist_for_multinode(
+            global_rank=global_rank,
+            world_size=world_size,
+            master_port=params.master_port,
+            master_addr=params.master_addr,
+        )
+    # need torch.distributed.barrier() after fix_random_seed() as it fixes
+    #  random seeds of all GPUs, not just the GPU of this process.
+    dist_barrier()
 
     setup_logger(f"{params.exp_dir}/log/log-train")
     logging.info("Training started")
 
-    if args.tensorboard and rank == 0:
+    if args.tensorboard and global_rank == 0:
         tb_writer = SummaryWriter(log_dir=f"{params.exp_dir}/tensorboard")
     else:
         tb_writer = None
 
     device = torch.device("cpu")
     if torch.cuda.is_available():
-        device = torch.device("cuda", rank)
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
     logging.info(f"Device: {device}")
 
     sp = Ssentencepiece(params.bpe_model)
@@ -1690,7 +1762,7 @@ def run(rank, world_size, args):
 
     assert params.save_every_n >= params.average_period
     model_avg: Optional[nn.Module] = None
-    if rank == 0:
+    if global_rank == 0:
         # model_avg is only used with rank 0
         model_avg = copy.deepcopy(model).to(torch.float64)
 
@@ -1702,7 +1774,7 @@ def run(rank, world_size, args):
     model.to(device)
     if world_size > 1:
         logging.info("Using DDP")
-        model = DDP(model, device_ids=[rank], find_unused_parameters=True)
+        model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
 
     optimizer = ScaledMuon(
         model.parameters(),
@@ -1787,7 +1859,6 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    global_rank = rank
     training_sets = params.training_sets
     training_weights = params.training_weights
     validation_sets = params.validation_sets
@@ -1834,7 +1905,9 @@ def run(rank, world_size, args):
         # uuns in the main process and relies on the currently-set random seed
         # (in practice it's just the random module's
         # seed and possibly the numpy seed that really matter here.
+        dist_barrier()
         fix_random_seed(params.seed + epoch - 1)
+        dist_barrier()
 
         num_copies = copies_per_epoch[epoch - 1]
         logging.info(f"On epoch {epoch}, for dataloader: num_copies={num_copies}, this will affect num batches.")
@@ -1863,13 +1936,20 @@ def run(rank, world_size, args):
 
         (model.module if isinstance(model, DDP) else model).encoder.compute_projection_overlap(verbose=True)  # for diagnostics
 
-        seed = params.seed + 50 * epoch  + 512 * rank
+        seed = params.seed + 50 * epoch  + 512 * global_rank
 
         specaug = AlternatingSpecAugment(
             seed=seed,
         )  # otherwise use all default settings.
 
-        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            with torch.cuda.device(local_rank):
+                # set CUDA seed for "my GPU" in a rank-and-epoch-dependent way.
+                # This is not not very important, it should just affect the
+                # AddNoise() module in subsampling.py
+                torch.cuda.manual_seed(seed)
+        else:
+            torch.manual_seed(seed)
 
         if tb_writer is not None:
             tb_writer.add_scalar("train/epoch", epoch, params.batch_idx_train)
@@ -1891,7 +1971,7 @@ def run(rank, world_size, args):
             tb_writer=tb_writer,
             specaug=specaug,
             world_size=world_size,
-            rank=rank,
+            rank=global_rank,
         )
 
         if params.print_diagnostics:
@@ -1908,7 +1988,7 @@ def run(rank, world_size, args):
             optimizer=optimizer,
             scheduler=scheduler,
             scaler=scaler,
-            rank=rank,
+            rank=global_rank,
         )
 
     logging.info("Done!")
@@ -1953,10 +2033,21 @@ def main():
 
     world_size = args.world_size
     assert world_size >= 1
-    if world_size > 1:
-        mp.spawn(run, args=(world_size, args), nprocs=world_size, join=True)
+    if args.local_world_size is None:
+        local_world_size = world_size
     else:
-        run(rank=0, world_size=1, args=args)
+        local_world_size = args.local_world_size
+
+    # CUDA_VISIBLE_DEVICES is read from the environment first; if it is not
+    # set, default to the first `local_world_size` GPUs.
+    os.environ.setdefault(
+        "CUDA_VISIBLE_DEVICES", ",".join(map(str, range(local_world_size)))
+    )
+
+    if world_size > 1:
+        mp.spawn(run, args=(world_size, args), nprocs=local_world_size, join=True)
+    else:
+        run(local_rank=0, world_size=1, args=args)
 
 
 torch.set_num_threads(1)

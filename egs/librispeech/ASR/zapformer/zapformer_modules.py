@@ -18,13 +18,13 @@
 import logging
 import math
 import copy
-import random
 from typing import Optional, Tuple, Union, Any
 
 import torch
 import torch.nn as nn
 from torch import Tensor
 from torch.cuda.amp import custom_bwd, custom_fwd
+from diag_log import diag_log_gate
 from zapformer_utils import limit_param_value
 
 
@@ -256,7 +256,7 @@ class CausalSequenceNorm(torch.nn.Module):
             x, offset, scale, ballast_rms, ballast_frames,
         )
 
-        if random.random() < 0.002:
+        if diag_log_gate(0.002):
             x_rms = (x ** 2).mean().sqrt()
             ans_rms = (ans ** 2).mean().sqrt()
             logging.info(f"name={self.name}: x_rms={x_rms}, ans_rms={ans_rms}, scale={self.scale.item()}, offset={self.offset.item()}, ballast_rms={self.ballast_rms.item()}, ballast_frames*100={100*self.ballast_frames.item()}")
@@ -323,7 +323,7 @@ class SequenceNorm(torch.nn.Module):
             x, offset, scale, mask,
         )
 
-        if random.random() < 0.002:
+        if diag_log_gate(0.002):
             x_rms = (x ** 2).mean().sqrt()
             ans_rms = (ans ** 2).mean().sqrt()
             logging.info(f"name={self.name}: x_rms={x_rms}, ans_rms={ans_rms}, scale={self.scale.item()}, offset={self.offset.item()}")
@@ -410,7 +410,7 @@ class RmsNorm(torch.nn.Module):
             x, eps, scale,
         )
 
-        if random.random() < 0.002:
+        if diag_log_gate(0.002):
             x_rms = (x ** 2).mean().sqrt()
             ans_rms = (ans ** 2).mean().sqrt()
             logging.info(f"name={self.name}: x_rms={x_rms}, ans_rms={ans_rms}, eps={eps.item()}, scale={scale.item()}")
@@ -491,7 +491,7 @@ class OrthogonalPenaltyFunction(torch.autograd.Function):
                 prod.backward(gradient=prod * penalty_scale)
 
 
-                do_print = random.random() < 0.002
+                do_print = diag_log_gate(0.002)
                 if do_print:
                     # we print a normalized version of the loss, by dividing by the
                     # number of rows.
@@ -577,7 +577,7 @@ class ScaleLimiterFunction(torch.autograd.Function):
 
                 excess = (rms / ctx.max_rms - 1.).relu().mean()
 
-                if random.random() < 0.002:
+                if diag_log_gate(0.002):
                     logging.info(
                         f"ScaleLimiter: name={ctx.name}, max_rms={ctx.max_rms}, "
                         f"rms={rms.mean().item()}, excess={excess.item()}, "
@@ -668,7 +668,7 @@ class CorrelationLimiterFunction(torch.autograd.Function):
                 correlation = (S1 * S2).mean()
                 loss = (correlation - ctx.limit).relu()
 
-                if random.random() < 0.001:
+                if diag_log_gate(0.001):
                     logging.info(
                         f"CorrelationLimiter: name={ctx.name}, loss_scale={aux_loss_scale}, correlation={correlation}, limit={ctx.limit}, loss={loss}"
                     )

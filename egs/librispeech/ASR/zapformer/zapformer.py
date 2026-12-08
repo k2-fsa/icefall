@@ -24,6 +24,7 @@ import warnings
 from typing import List, Optional, Tuple, Union
 
 import torch
+from diag_log import diag_log_gate
 from encoder_interface import EncoderInterface
 from zapformer_modules import (
     ActivationAndLinear,
@@ -1201,7 +1202,7 @@ class MultiheadRelPosGatedSelfAttention(nn.Module):
 
         if torch.jit.is_scripting() or torch.jit.is_tracing():
             pass
-        elif random.random() < 0.001:
+        elif diag_log_gate(0.001):
             self._print_attn_entropy(attn_weights)
 
         vg = self.vg_in_proj(x_vg)
@@ -1404,7 +1405,7 @@ class PenalizeLargeAttentionScores(torch.autograd.Function):
                     avg_scores = avg_scores * (~mask) # mask: (batch, time)
                 query_scores = (avg_scores - ctx.limit).relu()
 
-                if random.random() < 0.0005:
+                if diag_log_gate(0.0005):
                     query_excess = query_scores.mean(dim=(1,2)).to('cpu')
                     avg_scores_mean = avg_scores.mean(dim=(1,2)).to('cpu')
                     logging.info(f"PenalizeLargeAttentionScores: {ctx.name}, limit={ctx.limit}, avg_scores={avg_scores_mean}, query_excess={query_excess}")

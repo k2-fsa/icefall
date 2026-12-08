@@ -17,8 +17,8 @@
 import contextlib
 import math
 import logging
-import random
 from collections import defaultdict
+from diag_log import diag_log_gate
 from torch.optim.lr_scheduler import LambdaLR
 
 from typing import Dict, List, Optional, Tuple, Union
@@ -257,7 +257,7 @@ def muon_internal(
         col_sumsq =  (g ** 2).mean(dim=1, keepdim=True)
         g = g * (col_sumsq.mean(dim=2, keepdim=True).sqrt() + eps) / (col_sumsq.sqrt() + eps)
 
-    if random.random() < 0.0005:
+    if diag_log_gate(0.0005):
         for dim in [1, 2]:
             scale_ratio = (g ** 2).mean(dim=dim).sqrt()  * (max(rows, cols) ** 0.5)
             logging.info(f"dim={dim}, shape={g.shape}, abs-mean of scale_ratio is {(scale_ratio-1).abs().mean()}, min,max are {scale_ratio.min()},{scale_ratio.max()}")
