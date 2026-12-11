@@ -1171,7 +1171,7 @@ def train_one_epoch(
                 rank=rank,
             )
 
-        if params.use_autocast:
+        if params.use_fp16:
             cur_grad_scale = scaler._scale.item()
 
             if cur_grad_scale < 0.01:
@@ -1201,14 +1201,14 @@ def train_one_epoch(
 
         if batch_idx % params.log_interval == 0:
             cur_lr = max(scheduler.get_last_lr())
-            cur_grad_scale = scaler._scale.item() if params.use_autocast else 1.0
+            cur_grad_scale = scaler._scale.item() if params.use_fp16 else 1.0
 
             logging.info(
                 f"Epoch {params.cur_epoch}, "
                 f"batch {batch_idx}, loss[{loss_info}], "
                 f"tot_loss[{tot_loss}], batch size: {batch_size}, "
                 f"lr: {cur_lr:.2e}, "
-                + (f"grad_scale: {scaler._scale.item()}" if params.use_autocast else "")
+                + (f"grad_scale: {scaler._scale.item()}" if params.use_fp16 else "")
             )
 
             if tb_writer is not None:
@@ -1220,7 +1220,7 @@ def train_one_epoch(
                     tb_writer, "train/current_", params.batch_idx_train
                 )
                 tot_loss.write_summary(tb_writer, "train/tot_", params.batch_idx_train)
-                if params.use_autocast:
+                if params.use_fp16:
                     tb_writer.add_scalar(
                         "train/grad_scale", cur_grad_scale, params.batch_idx_train
                     )
@@ -1463,8 +1463,8 @@ def run(rank, world_size, args):
             spec_augment=spec_augment,
         )
 
-    scaler = create_grad_scaler(enabled=params.use_autocast, init_scale=1.0)
-    if checkpoints and "grad_scaler" in checkpoints:
+    scaler = create_grad_scaler(enabled=params.use_fp16, init_scale=1.0)
+    if checkpoints and "grad_scaler" in checkpoints and params.use_fp16:
         logging.info("Loading grad scaler state dict")
         scaler.load_state_dict(checkpoints["grad_scaler"])
 
