@@ -153,7 +153,12 @@ class ContextGraph:
                         output = None
                         break
                 node.output = output
-                node.output_score += 0 if output is None else output.output_score
+                # A later phrase can raise a shared prefix's token score
+                # without visiting its descendants. Use the final prefix sum.
+                node.node_score = current_node.node_score + node.token_score
+                node.output_score = node.node_score if node.is_end else 0
+                if output is not None:
+                    node.output_score += output.output_score
                 queue.append(node)
 
     def build(
