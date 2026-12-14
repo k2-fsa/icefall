@@ -729,7 +729,24 @@ class Identity(torch.nn.Module):
 
 def torch_compile(fn, *args, **kwargs):
     if hasattr(torch, 'compile'):
-        fn = torch.compile(fn, *args, **kwargs, dynamic=True, options={"shape_padding": True, "force_shape_pad": True})
+        # Only pass optimization options supported by the installed version
+        # of torch so we stay backward compatible with older torch releases.
+        # This is the same idea as inspecting
+        # inspect.signature(torch.onnx.export) before passing newer keyword
+        # arguments; here the options are torch._inductor.config keys, so we
+        # check for their existence before passing them.
+        options = dict()
+        try:
+            from torch._inductor import config as _inductor_config
+
+            if hasattr(_inductor_config, "shape_padding"):
+                options["shape_padding"] = True
+            if hasattr(_inductor_config, "force_shape_pad"):
+                options["force_shape_pad"] = True
+        except ImportError:
+            pass
+
+        fn = torch.compile(fn, *args, **kwargs, dynamic=True, options=options)
     return fn
 
 def swash(x: Tensor) -> Tensor:
@@ -737,7 +754,6 @@ def swash(x: Tensor) -> Tensor:
     return 0.25 * logaddexp(zero, 4 * x - 1.0) - 0.08 * x - 0.07831542175
 
 def swash_and_deriv(x: Tensor):
-    # no longer needed.
     x_offset = 4. * x - 1.
     denom = 1. + x_offset.exp()
     inv_denom = 1. / denom  # note: 1 / infinity = 0.
@@ -764,7 +780,15 @@ class Swash(torch.nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         """Return Swash activation, which is the same as SwooshR but with a factor of 4
         on the input and 0.25 on the output.."""
-        if torch.jit.is_scripting() or torch.jit.is_tracing():
+        # Use the uncompiled function when scripting, tracing, or when x is a
+        # symbolic tensor (e.g. an fx.Proxy or FakeTensor seen while
+        # torch.export() is tracing); older torch versions cannot trace
+        # through torch.compile()-wrapped functions.
+        if (
+            torch.jit.is_scripting()
+            or torch.jit.is_tracing()
+            or type(x) is not torch.Tensor
+        ):
             return swash(x)
         return self.func(x)
 
@@ -822,7 +846,7 @@ class ActivationAndLinear(torch.nn.Module):
         in_channels: number of input channels, e.g. 256
         out_channels: number of output channels, e.g. 256
         bias: if true, have a bias
-        activation: the activation function, for now just support SiLU
+        activation: the activation function, either "SiLU" or "Swash"
     """
     def __init__(
         self,
@@ -848,16 +872,34 @@ class ActivationAndLinear(torch.nn.Module):
 
         self.activation = activation
 
-        assert activation in ["SiLU"]
-        self.forward_func = torch_compile(silu)
-        self.backward_func = torch_compile(silu_and_deriv)
+        if activation == "SiLU":
+            self.forward_func = torch_compile(silu)
+            self.backward_func = torch_compile(silu_and_deriv)
+        elif activation == "Swash":
+            self.forward_func = torch_compile(swash)
+            self.backward_func = torch_compile(swash_and_deriv)
+        else:
+            assert False, f"Unsupported activation: {activation}"
 
 
 
     def forward(self, x: Tensor):
         if not self.training or torch.jit.is_scripting() or torch.jit.is_tracing():
-            if torch.jit.is_scripting() or torch.jit.is_tracing():
-                x = silu(x)
+            # Use the uncompiled activation when scripting, tracing, or when x
+            # is a symbolic tensor (e.g. an fx.Proxy or FakeTensor seen while
+            # torch.export() is tracing); older torch versions cannot trace
+            # through torch.compile()-wrapped functions.
+            if (
+                torch.jit.is_scripting()
+                or torch.jit.is_tracing()
+                or type(x) is not torch.Tensor
+            ):
+                if self.activation == "SiLU":
+                    x = silu(x)
+                elif self.activation == "Swash":
+                    x = swash(x)
+                else:
+                    assert False, "Unsupported activation: " + self.activation
             else:
                 x = self.forward_func(x)
             return torch.nn.functional.linear(x, self.weight, self.bias)

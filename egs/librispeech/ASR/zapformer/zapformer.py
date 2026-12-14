@@ -1548,11 +1548,32 @@ class AngularFreqBasis(nn.Module):
         log_freqs = torch.linspace(math.log(low_freq_factor), math.log(1 + low_freq_factor), num_freqs)
         freqs = math.pi * (log_freqs.exp() - low_freq_factor)  # range from 0 to pi.
         freqs[0] = 0.0  # in case of roundoff
-        self.register_buffer('freqs', freqs, persistent=False)
+        # These must be persistent buffers rather than plain attributes so
+        # that torch.export() lifts them as graph state: on torch <= 2.3 an
+        # op on a plain tensor attribute fails inside FakeTensorMode ("Please
+        # convert all Tensors to FakeTensors first"), and on torch 2.5 buffers
+        # missing from the state dict raise SpecViolationError.
+        self.register_buffer('freqs', freqs, persistent=True)
+        self.register_buffer('_cached_basis', torch.empty(0), persistent=True)
 
-        self._cached_basis: Tensor = torch.empty(0)
         self._cached_seq_len: int = -1
         self._cached_left_context_len: int = -1
+
+        def _fix_state_dict(state_dict, prefix, *args, **kwargs):
+            # freqs is deterministic and _cached_basis is a runtime cache whose
+            # shape depends on the last warmup; tolerate checkpoints that
+            # predate these keys or that carry a differently shaped cache.
+            # This is a hook rather than a _load_from_state_dict override so we
+            # add no methods to the class (methods confuse torch.jit's type
+            # inference and can trip trace-check name mangling).
+            state_dict.setdefault(prefix + "freqs", self.freqs)
+            state_dict[prefix + "_cached_basis"] = self._cached_basis
+
+        # The public method is unavailable in older Torch versions and its
+        # callback receives the module as an extra argument in newer ones.
+        # The private method has the same state-dict-only callback signature
+        # across all supported versions.
+        self._register_load_state_dict_pre_hook(_fix_state_dict)
 
     def forward(self, seq_len: int, left_context_len: int, device: torch.device) -> Tensor:
         """
@@ -1586,9 +1607,13 @@ class AngularFreqBasis(nn.Module):
         basis = basis.reshape(basis.shape[0], -1)
         # basis: (2 * seq_len + left_context_len - 1, 2 * num_freqs)
 
-        self._cached_basis = basis
-        self._cached_seq_len = seq_len
-        self._cached_left_context_len = left_context_len
+        if type(basis) is torch.Tensor:
+            # Only cache concrete tensors; while torch.export() is tracing, a
+            # cache miss here would store a fake tensor in the module and
+            # corrupt all later eager runs.
+            self._cached_basis = basis
+            self._cached_seq_len = seq_len
+            self._cached_left_context_len = left_context_len
         return basis
 
 
