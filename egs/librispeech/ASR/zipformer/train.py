@@ -1464,7 +1464,7 @@ def run(rank, world_size, args):
         )
 
     scaler = create_grad_scaler(enabled=params.use_fp16, init_scale=1.0)
-    if checkpoints and "grad_scaler" in checkpoints and params.use_fp16:
+    if checkpoints and checkpoints.get("grad_scaler") and params.use_fp16:
         logging.info("Loading grad scaler state dict")
         scaler.load_state_dict(checkpoints["grad_scaler"])
 
