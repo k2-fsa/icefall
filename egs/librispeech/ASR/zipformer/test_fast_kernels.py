@@ -45,6 +45,9 @@ def check(name, a, b, tol):
 
 
 def test_swoosh():
+    if not torch.cuda.is_available():
+        print("swoosh: skipped (needs CUDA)")
+        return
     print("swoosh")
     for act in ("SwooshL", "SwooshR"):
         for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 1e-2)):
@@ -72,6 +75,9 @@ def test_swoosh():
 
 
 def test_actlin():
+    if not torch.cuda.is_available():
+        print("ActivationDropoutAndLinear: skipped (needs CUDA)")
+        return
     print("ActivationDropoutAndLinear")
     for act, shared in (("SwooshL", 0), ("SwooshR", -1), ("SwooshL", None), ("SwooshR", 1)):
         for amp, tol in ((False, 1e-5), (True, 2e-2)):
@@ -102,6 +108,9 @@ def test_actlin():
 
 
 def test_softmax():
+    if not torch.cuda.is_available():
+        print("softmax: skipped (needs CUDA)")
+        return
     print("softmax")
     for dtype, amp, tol in ((torch.float32, False, 1e-5), (torch.bfloat16, True, 2e-2)):
         x = (torch.randn(4, 3, 77, 77, device="cuda") * 3).to(dtype).requires_grad_()
@@ -120,6 +129,9 @@ def test_softmax():
 
 
 def test_balancer():
+    if not torch.cuda.is_available():
+        print("balancer: skipped (needs CUDA)")
+        return
     print("balancer (analytic backward)")
     # (name, per-channel shift, scale, min_mean, max_mean, min_rms, max_rms)
     cases = [
@@ -158,6 +170,9 @@ def test_balancer():
 
 
 def test_balancer_channel_dim1():
+    if not torch.cuda.is_available():
+        print("balancer channel_dim=1: skipped (needs CUDA)")
+        return
     print("balancer channel_dim=1 (NCHW and channels_last)")
     Ref = S.BalancerFunction
     for cl in (False, True):
@@ -204,6 +219,9 @@ def _run_subsampling(feature: str, path: str):
 
 
 def test_channels_last_subsampling():
+    if not torch.cuda.is_available():
+        print("Conv2dSubsampling channels_last: skipped (needs CUDA)")
+        return
     print("Conv2dSubsampling channels_last (fresh processes, subsampling imported first)")
     with tempfile.TemporaryDirectory() as d:
         y0, gx0, cl0 = _run_subsampling("0", os.path.join(d, "ref.pt"))
@@ -214,6 +232,9 @@ def test_channels_last_subsampling():
 
 
 def test_balancer_edge_cases():
+    if not torch.cuda.is_available():
+        print("balancer edge cases: skipped (needs CUDA)")
+        return
     print("balancer edge cases")
     Fast = F.make_balancer_function(S.BalancerFunction)
     Ref = S.BalancerFunction
@@ -257,6 +278,9 @@ def test_balancer_edge_cases():
 
 
 def test_softmax_fp32_input_autocast():
+    if not torch.cuda.is_available():
+        print("softmax fp32 autocast: skipped (needs CUDA)")
+        return
     print("softmax float32 input, autocast fp16 output")
     x = torch.tensor([[0.0, -9.0]], device="cuda")
     g = torch.tensor([[0.0, 1e-4]], device="cuda", dtype=torch.float16)
@@ -288,7 +312,8 @@ def test_cpu_and_scripting():
         Patched.forward = F.make_swoosh_forward(name, Ref.forward, S.logaddexp)
         check(f"{name} CPU eager", Patched()(xc), Ref()(xc), 1e-5)
         check(f"{name} scripted", torch.jit.script(Patched())(xc), Ref()(xc), 1e-5)
-        check(f"{name} CUDA", Patched()(xc.cuda()), Ref()(xc.cuda()), 1e-5)
+        if torch.cuda.is_available():
+            check(f"{name} CUDA", Patched()(xc.cuda()), Ref()(xc.cuda()), 1e-5)
 
 
 def test_other_device():

@@ -17,6 +17,7 @@ import pytest
 import torch
 
 import zapformer
+from export_utils import prepare_for_torch_export
 from train import get_model, get_params, get_parser
 from zapformer_modules import ActivationAndLinear
 
@@ -133,7 +134,14 @@ def test_traced_full_context_encoder_accepts_any_length():
     enc.encoder.warmup_angular_freq_bases(seq_len=400, left_context_len=0, device=torch.device("cpu"))
     x = torch.randn(1, 200, 80)
     with torch.no_grad():
-        traced = torch.jit.trace(enc, (x, torch.tensor([200])))
+        # Torch 2.5 can report a false TracingCheckError here: its second
+        # tracing pass creates a graph with different generated class names
+        # (___torch_mangle_N) even though the traced module is equivalent.
+        # The explicit checks below exercise the traced graph on lengths that
+        # differ from the example input and provide the relevant validation.
+        traced = torch.jit.trace(
+            enc, (x, torch.tensor([200])), check_trace=False
+        )
         for T in range(201, 209):
             xi = torch.randn(1, T, 80)
             out, _ = traced(xi, torch.tensor([T]))
@@ -227,11 +235,85 @@ def test_torch_export_streaming_step():
     except TypeError:
         pytest.skip("this torch version does not support torch.export(..., strict=False)")
 
+    # Prepare an inference copy explicitly: non-strict export on older Torch
+    # does not set Dynamo's is_compiling() flag, and cannot capture the shared
+    # plain-tensor caches used by the training model.
+
     model = _build_model(32, 128)
     _, enc = _streaming_encoder(model)
     x = torch.randn(1, enc.chunk_size * 2 + 7, 80)
+    export_enc = prepare_for_torch_export(enc)
     with torch.no_grad():
-        ep = torch.export.export(enc, (x, _init_states(enc)), strict=False)
+        try:
+            ep = torch.export.export(
+                export_enc, (x, _init_states(export_enc)), strict=False
+            )
+        except Exception as e:
+            # Torch 2.2.2's non-strict exporter can reject the data-dependent
+            # scalar conversions in this model before producing an exported
+            # program.  This is an exporter limitation, rather than a model
+            # failure; keep the limitation visible in the test summary.
+            if e.__class__.__name__ == "DataDependentOutputException":
+                pytest.skip(
+                    "this torch.export version cannot capture data-dependent "
+                    "scalar outputs"
+                )
+            raise
         out, _ = ep.module()(x, _init_states(enc))
         ref, _ = enc(x, _init_states(enc))
+    if type(out) is not torch.Tensor or type(ref) is not torch.Tensor:
+        # torch 2.3.x non-strict export can leave fake/functional tensors in
+        # the outputs of ep.module(); there is nothing concrete to compare then.
+        pytest.skip("torch.export produced non-concrete outputs on this torch version")
     assert _rel_diff(out, ref) < 1e-4
+
+
+class _SharedAngularBasis(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.first = zapformer.AngularFreqBasis(4)
+        self.second = self.first
+
+    def forward(self, x):
+        return (
+            self.first(x.shape[0], 0, x.device)
+            + self.second(x.shape[0], 0, x.device)
+            + x.sum()
+        )
+
+
+def test_prepare_shared_angular_basis_for_export():
+    model = _SharedAngularBasis().eval()
+    x = torch.randn(4)
+    model.first(10, 0, x.device)
+    cache = model.first._cached_basis
+    ref = model(x)
+
+    prepared = prepare_for_torch_export(model)
+    assert prepared.first is prepared.second
+    assert prepared.first is not model.first
+    assert "_cached_basis" in dict(prepared.first.named_buffers())
+    assert "freqs" in prepared.first.state_dict()
+    torch.testing.assert_close(prepared(x), ref)
+
+    # Preparing and exporting a copy must leave the training cache and the
+    # original checkpoint format unchanged.
+    assert model.first._cached_basis is cache
+    assert "_cached_basis" not in dict(model.first.named_buffers())
+    assert not model.state_dict()
+    assert type(cache) is torch.Tensor
+    torch.testing.assert_close(model(x), ref)
+
+    if hasattr(torch, "export"):
+        ep = torch.export.export(prepared, (x,), strict=False)
+        out = ep.module()(x)
+        if type(out) is not torch.Tensor:
+            # As in the streaming export test, Torch 2.3's non-strict exporter
+            # can return FakeTensors, which cannot be compared numerically.
+            pytest.skip("torch.export produced non-concrete outputs on this torch version")
+        torch.testing.assert_close(out, ref)
+
+
+def test_prepare_angular_basis_requires_warmup():
+    with pytest.raises(ValueError, match="warmup_angular_freq_bases"):
+        prepare_for_torch_export(_SharedAngularBasis())
