@@ -113,7 +113,7 @@ def plot_feature(spectrogram):
     plt.tight_layout()
 
     fig.canvas.draw()
-    data = np.fromstring(fig.canvas.tostring_rgb(), dtype=np.uint8, sep="")
+    data = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
     data = data.reshape(fig.canvas.get_width_height()[::-1] + (3,))
     plt.close()
     return data
@@ -247,6 +247,18 @@ def save_checkpoint(
     if isinstance(model, DDP):
         model = model.module
 
+    sampler_state_dict = None
+    if sampler is not None:
+        try:
+            sampler_state_dict = sampler.state_dict()
+        except RuntimeError as e:
+            if "checkpointing requires indexed lazy inputs" not in str(e):
+                raise
+            logging.warning(
+                "Not saving sampler state because this Lhotse version requires "
+                "indexed lazy inputs for sampler checkpointing."
+            )
+
     checkpoint = {
         "model": model.state_dict(),
         "optimizer_g": optimizer_g.state_dict() if optimizer_g is not None else None,
@@ -254,7 +266,7 @@ def save_checkpoint(
         "scheduler_g": scheduler_g.state_dict() if scheduler_g is not None else None,
         "scheduler_d": scheduler_d.state_dict() if scheduler_d is not None else None,
         "grad_scaler": scaler.state_dict() if scaler is not None else None,
-        "sampler": sampler.state_dict() if sampler is not None else None,
+        "sampler": sampler_state_dict,
     }
 
     if params:
