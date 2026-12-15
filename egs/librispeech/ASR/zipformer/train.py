@@ -78,7 +78,7 @@ from joiner import Joiner
 from lhotse.cut import Cut
 from lhotse.dataset import SpecAugment
 from lhotse.dataset.sampling.base import CutSampler
-from lhotse.utils import fix_random_seed
+from lhotse.utils import compute_num_frames, fix_random_seed
 from model import AsrModel
 from optim import Eden, ScaledAdam
 from scaling import ScheduledFloat
@@ -1412,7 +1412,14 @@ def run(rank, world_size, args):
 
         # In ./zipformer.py, the conv module uses the following expression
         # for subsampling
-        T = ((c.num_frames - 7) // 2 + 1) // 2
+        # c.num_frames is None for cuts without precomputed features,
+        # e.g. raw-audio cuts used with --on-the-fly-feats true.
+        num_frames = c.num_frames
+        if num_frames is None:
+            num_frames = compute_num_frames(
+                c.duration, frame_shift=0.01, sampling_rate=c.sampling_rate
+            )
+        T = ((num_frames - 7) // 2 + 1) // 2
         tokens = sp.encode(c.supervisions[0].text, out_type=str)
 
         if args.use_ctc:
