@@ -879,7 +879,7 @@ class ActivationAndLinear(torch.nn.Module):
             self.forward_func = torch_compile(swash)
             self.backward_func = torch_compile(swash_and_deriv)
         else:
-            assert False, f"Unsupported activation: {activation}"
+            raise ValueError(f"Unsupported activation: {activation}")
 
 
 
@@ -899,7 +899,7 @@ class ActivationAndLinear(torch.nn.Module):
                 elif self.activation == "Swash":
                     x = swash(x)
                 else:
-                    assert False, "Unsupported activation: " + self.activation
+                    raise ValueError("Unsupported activation: " + self.activation)
             else:
                 x = self.forward_func(x)
             return torch.nn.functional.linear(x, self.weight, self.bias)
