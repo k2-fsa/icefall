@@ -213,21 +213,106 @@ def add_meta_data(
 
 def export_onnx_fp16(onnx_fp32_path, onnx_fp16_path):
     import onnxmltools
-    from onnxmltools.utils.float16_converter import convert_float_to_float16
+
+    try:
+        from onnxmltools.utils.float16_converter import convert_float_to_float16
+    except ImportError:
+        # Recent onnxmltools releases moved the converter to
+        # onnxconverter-common.
+        from onnxconverter_common.float16 import convert_float_to_float16
 
     onnx_fp32_model = onnxmltools.utils.load_model(onnx_fp32_path)
     onnx_fp16_model = convert_float_to_float16(onnx_fp32_model, keep_io_types=True)
+    _check_io_types_unchanged(onnx_fp32_model, onnx_fp16_model)
+    _fix_cast_nodes_after_fp16_conversion(onnx_fp16_model)
     onnxmltools.utils.save_model(onnx_fp16_model, onnx_fp16_path)
 
 
 def export_onnx_fp16_large_2gb(onnx_fp32_path, onnx_fp16_path):
     import onnxmltools
-    from onnxmltools.utils.float16_converter import convert_float_to_float16_model_path
 
+    try:
+        from onnxmltools.utils.float16_converter import (
+            convert_float_to_float16_model_path
+        )
+    except ImportError:
+        from onnxconverter_common.float16 import convert_float_to_float16_model_path
+
+    onnx_fp32_model = onnxmltools.utils.load_model(onnx_fp32_path)
     onnx_fp16_model = convert_float_to_float16_model_path(
         onnx_fp32_path, keep_io_types=True
     )
+    _check_io_types_unchanged(onnx_fp32_model, onnx_fp16_model)
+    _fix_cast_nodes_after_fp16_conversion(onnx_fp16_model)
     onnxmltools.utils.save_model(onnx_fp16_model, onnx_fp16_path)
+
+
+def _check_io_types_unchanged(fp32_model, fp16_model):
+    """Ensure FP16 conversion does not change the graph interface types."""
+
+    def get_types(model):
+        return {
+            value_info.name: value_info.type.tensor_type.elem_type
+            for value_info in list(model.graph.input) + list(model.graph.output)
+        }
+
+    expected = get_types(fp32_model)
+    actual = get_types(fp16_model)
+    if actual != expected:
+        raise RuntimeError(
+            "FP16 conversion changed ONNX input/output types: "
+            f"expected {expected}, got {actual}"
+        )
+
+
+def _fix_cast_nodes_after_fp16_conversion(model):
+    """Fix Cast nodes left inconsistent by the FP16 converter.
+
+    keep_io_types=True keeps graph inputs and outputs in float32.  Internally,
+    however, onnxconverter-common may rewrite a Cast output's declared type to
+    float16 without updating the Cast node's ``to`` attribute.  ONNX Runtime
+    rejects such a model because the node still produces float32 while its
+    output is declared float16.
+
+    Align only Cast nodes whose outputs were converted to float16.  Casts that
+    remain part of the float32 graph interface are left unchanged.
+    """
+    float32 = onnx.TensorProto.FLOAT
+    float16 = onnx.TensorProto.FLOAT16
+
+    def fix_graph(graph):
+        declared_fp16 = {
+            value_info.name
+            for value_info in list(graph.value_info) + list(graph.output)
+            if value_info.type.tensor_type.elem_type == float16
+        }
+
+        num_fixed = 0
+        for node in graph.node:
+            if node.op_type != "Cast":
+                continue
+            for attr in node.attribute:
+                if attr.name == "to" and attr.i == float32:
+                    if any(name in declared_fp16 for name in node.output):
+                        attr.i = float16
+                        num_fixed += 1
+
+        for node in graph.node:
+            for attr in node.attribute:
+                if attr.HasField("g"):
+                    num_fixed += fix_graph(attr.g)
+                for sub_graph in attr.graphs:
+                    num_fixed += fix_graph(sub_graph)
+
+        return num_fixed
+
+    num_fixed = fix_graph(model.graph)
+    if num_fixed > 0:
+        logging.info(
+            f"Fixed {num_fixed} Cast node(s) after FP16 conversion"
+        )
+
+    return model
 
 
 class OnnxModel(nn.Module):

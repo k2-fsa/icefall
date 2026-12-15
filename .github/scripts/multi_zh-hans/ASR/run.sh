@@ -6,7 +6,10 @@ git config --global user.name "k2-fsa"
 git config --global user.email "csukuangfj@gmail.com"
 git config --global lfs.allowincompletepush true
 
-python3 -m pip install onnxmltools==1.13.0 onnx==1.17.0 onnxruntime==1.17.1 sherpa-onnx
+# ONNX, ONNX Runtime, NumPy, and onnxmltools are provided by the Docker image.
+# Install onnxconverter-common here as well until all CI images include the
+# Dockerfile update that adds it.
+python3 -m pip install onnxconverter-common sherpa-onnx
 
 log() {
   # This function is from espnet
