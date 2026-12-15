@@ -30,8 +30,8 @@ import argparse
 import logging
 
 import onnxruntime as ort
+import soundfile as sf
 import torch
-import torchaudio
 from tokenizer import Tokenizer
 
 
@@ -134,7 +134,12 @@ def main():
     audio = model(tokens, tokens_lens)  # (1, T')
 
     output_filename = args.output_filename
-    torchaudio.save(output_filename, audio, sample_rate=model.sample_rate)
+    sf.write(
+        output_filename,
+        audio.squeeze(0).numpy(),
+        samplerate=model.sample_rate,
+        subtype="PCM_16",
+    )
     logging.info(f"Saved to {output_filename}")
 
 

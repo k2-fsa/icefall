@@ -835,10 +835,11 @@ def main():
                     target_sample_rate = 24_000
                     if ref_rms_list[i] < target_rms:
                         generated_wave = generated_wave * ref_rms_list[i] / target_rms
-                    torchaudio.save(
+                    sf.write(
                         f"{args.output_dir}/{utts[i]}.wav",
-                        generated_wave,
-                        target_sample_rate,
+                        generated_wave.squeeze(0).numpy(),
+                        samplerate=target_sample_rate,
+                        subtype="PCM_16",
                     )
 
     accelerator.wait_for_everyone()

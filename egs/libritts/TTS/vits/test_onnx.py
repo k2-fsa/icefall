@@ -32,8 +32,8 @@ import logging
 from pathlib import Path
 
 import onnxruntime as ort
+import soundfile as sf
 import torch
-import torchaudio
 from tokenizer import Tokenizer
 
 
@@ -131,7 +131,12 @@ def main():
     speaker = torch.tensor([1], dtype=torch.int64)  # (1, )
     audio = model(tokens, tokens_lens, speaker)  # (1, T')
 
-    torchaudio.save(str("test_onnx.wav"), audio, sample_rate=22050)
+    sf.write(
+        "test_onnx.wav",
+        audio.squeeze(0).numpy(),
+        samplerate=22050,
+        subtype="PCM_16",
+    )
     logging.info("Saved to test_onnx.wav")
 
 

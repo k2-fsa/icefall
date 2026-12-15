@@ -33,9 +33,9 @@ from pathlib import Path
 from typing import List
 
 import k2
+import soundfile as sf
 import torch
 import torch.nn as nn
-import torchaudio
 from tokenizer import Tokenizer
 from train import get_model, get_params
 from tts_datamodule import LJSpeechTtsDataModule
@@ -115,15 +115,17 @@ def infer_dataset(
         audio_lens_pred: List[int],
     ):
         for i in range(batch_size):
-            torchaudio.save(
+            sf.write(
                 str(params.save_wav_dir / f"{cut_ids[i]}_gt.wav"),
-                audio[i : i + 1, : audio_lens[i]],
-                sample_rate=params.sampling_rate,
+                audio[i, : audio_lens[i]].cpu().numpy(),
+                samplerate=params.sampling_rate,
+                subtype="PCM_16",
             )
-            torchaudio.save(
+            sf.write(
                 str(params.save_wav_dir / f"{cut_ids[i]}_pred.wav"),
-                audio_pred[i : i + 1, : audio_lens_pred[i]],
-                sample_rate=params.sampling_rate,
+                audio_pred[i, : audio_lens_pred[i]].cpu().numpy(),
+                samplerate=params.sampling_rate,
+                subtype="PCM_16",
             )
 
     device = next(model.parameters()).device
