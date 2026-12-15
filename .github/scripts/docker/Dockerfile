@@ -63,6 +63,7 @@ RUN case "${TORCH_VERSION}" in \
       onnxscript \
       onnxsim \
       onnx \
+      onnxconverter-common \
       onnxmltools \
       onnxruntime \
       piper_phonemize -f https://k2-fsa.github.io/icefall/piper_phonemize.html \
