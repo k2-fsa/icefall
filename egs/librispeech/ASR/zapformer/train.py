@@ -922,7 +922,8 @@ def save_checkpoint(
       sampler:
        The sampler for the training dataset.
       scaler:
-        The scaler used for mix precision training.
+        The scaler used for mix precision training. Only meaningful for fp16;
+        bf16 does not need loss scaling.
     """
     if rank != 0:
         return
@@ -1113,7 +1114,8 @@ def train_one_epoch(
       valid_dl:
         Dataloader for the validation dataset.
       scaler:
-        The scaler used for mix precision training.
+        The scaler used for mix precision training. Only used for fp16;
+        bf16 does not need loss scaling.
       model_avg:
         The stored model averaged from the start of training.
       tb_writer:
@@ -1133,7 +1135,7 @@ def train_one_epoch(
     param_plotter = ParamPlotter(model, tb_writer, period=50)
 
     def get_scaler_scale():
-        if params.use_autocast and scaler._scale is not None:
+        if params.use_fp16 and scaler._scale is not None:
             return scaler._scale.item()
         else:
             return 1.0
@@ -1167,23 +1169,29 @@ def train_one_epoch(
                     batch=batch,
                     is_training=True,
                     specaug=specaug,
-                    aux_loss_scale=get_scaler_scale() * params.aux_loss_scale * (0.25 if params.batch_idx_train > 2000 else 1.0),
+                    aux_loss_scale=params.aux_loss_scale * (0.25 if params.batch_idx_train > 2000 else 1.0),
                 )
             # summary stats
             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
 
             # NOTE: We use reduction==sum and loss is computed over utterances
             # in the batch and there is no normalization to it so far.
-            scaler.scale(loss).backward()
+            if params.use_fp16:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
             scheduler.set_batch(batch_idx)
 
             param_plotter.step(params.batch_idx_train)
             if True:
-                scaler.step(optimizer, data=params.max_duration * params.world_size)
-                scaler.update()
+                if params.use_fp16:
+                    scaler.step(optimizer, data=params.max_duration * params.world_size)
+                    scaler.update()
+                else:
+                    optimizer.step(data=params.max_duration * params.world_size)
                 optimizer.zero_grad()
 
-                if params.use_autocast:
+                if params.use_fp16:
                     cur_grad_scale = get_scaler_scale()
 
                     if cur_grad_scale < 0.01:
@@ -1261,7 +1269,7 @@ def train_one_epoch(
                 f"batch {batch_idx}, loss[{loss_info}], "
                 f"tot_loss[{tot_loss}], batch size: {batch_size}, "
                 f"physical_lr: {cur_lr:.3e}, logical_lr: {logical_lr:.3e}, accum_steps: {accum_steps:.3e}, "
-                + (f"grad_scale: {scaler._scale.item()}" if params.use_autocast else "")
+                + (f"grad_scale: {scaler._scale.item()}" if params.use_fp16 else "")
             )
 
 
@@ -1271,7 +1279,7 @@ def train_one_epoch(
                 tb_writer.add_scalar("train/accum_steps", accum_steps, params.batch_idx_train)
                 loss_info.write_summary(tb_writer, "train/current_", params.batch_idx_train)
                 tot_loss.write_summary(tb_writer, "train/tot_", params.batch_idx_train)
-                if params.use_autocast:
+                if params.use_fp16:
                     tb_writer.add_scalar("train/grad_scale", cur_grad_scale, params.batch_idx_train)
 
         if batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
@@ -1545,14 +1553,24 @@ def run(rank, world_size, args):
         T = ((num_frames - 7) // 2 + 1) // 2
         tokens = sp.encode(c.supervisions[0].text, out_type=str)
 
-        if T < len(tokens):
+        if params.use_ctc:
+            # For CTC `T < num_tokens + num_repeats` is needed, blanks are added.
+            num_repeats = sum(
+                [a == b for a, b in zip(tokens[1:], tokens[:-1])]
+            )
+            min_T = len(tokens) + num_repeats
+        else:
+            # For Transducer `T < num_tokens` is okay.
+            min_T = len(tokens)
+
+        if T < min_T:
             logging.warning(
-                f"Exclude cut with ID {c.id} from training. "
+                f"Exclude cut with ID {c.id} from training (too many supervision tokens). "
                 f"Number of frames (before subsampling): {c.num_frames}. "
                 f"Number of frames (after subsampling): {T}. "
                 f"Text: {c.supervisions[0].text}. "
                 f"Tokens: {tokens}. "
-                f"Number of tokens: {len(tokens)}"
+                f"Number of tokens: {len(tokens)}, min_T: {min_T}"
             )
             return False
 
@@ -1587,8 +1605,10 @@ def run(rank, world_size, args):
             params=params,
         )
 
-    scaler = GradScaler(enabled=params.use_autocast, init_scale=1.0)
-    if checkpoints and "grad_scaler" in checkpoints:
+    # GradScaler is only needed for fp16, whose dynamic range is too narrow.
+    # bf16 has the same exponent range as fp32 and must not be scaled.
+    scaler = GradScaler(enabled=params.use_fp16, init_scale=1.0)
+    if params.use_fp16 and checkpoints and checkpoints.get("grad_scaler"):
         logging.info("Loading grad scaler state dict")
         scaler.load_state_dict(checkpoints["grad_scaler"])
 
