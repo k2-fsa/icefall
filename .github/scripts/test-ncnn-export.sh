@@ -30,7 +30,11 @@ echo "which python3"
 which python3
 #/opt/hostedtoolcache/Python/3.8.16/x64/bin/python3
 
-cmake -D Python3_EXECUTABLE=$(which python3) ..
+cmake \
+  -D Python3_EXECUTABLE=$(which python3) \
+  -D CMAKE_CXX_STANDARD=17 \
+  -D CMAKE_CXX_STANDARD_REQUIRED=ON \
+  ..
 make -j4 pnnx
 
 ./src/pnnx || echo "pass"
