@@ -20,10 +20,21 @@ git submodule init
 git submodule update python/pybind11
 python3 setup.py bdist_wheel
 ls -lh dist/
-pip install dist/*.whl
+# Torch < 2.3 cannot use NumPy 2.  Installing ncnn's OpenCV dependency can
+# otherwise upgrade the NumPy 1.x already provided by these Docker images.
+if python3 -c 'import torch; v = tuple(map(int, torch.__version__.split("+")[0].split(".")[:2])); raise SystemExit(0 if v < (2, 3) else 1)'; then
+  python3 -m pip install "numpy<2" dist/*.whl
+else
+  python3 -m pip install dist/*.whl
+fi
 cd tools/pnnx
 mkdir build
 cd build
+
+# The current ncnn/pnnx CMakeLists sets CMAKE_CXX_STANDARD to 14 after
+# processing command-line cache values.  PyTorch 2.1 and newer headers require
+# C++17, so update the cloned build configuration before configuring it.
+sed -i 's/set(CMAKE_CXX_STANDARD 14)/set(CMAKE_CXX_STANDARD 17)/' ../CMakeLists.txt
 
 echo "which python3"
 
