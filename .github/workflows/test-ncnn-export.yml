@@ -5,7 +5,6 @@ on:
     branches:
       - master
   pull_request:
-    types: [labeled]
 
   schedule:
     - cron: "50 15 * * *"
@@ -34,7 +33,6 @@ jobs:
           echo "::set-output name=matrix::${MATRIX}"
 
   test_ncnn_export:
-    if: github.event.label.name == 'ready' || github.event.label.name == 'ncnn' || github.event_name == 'push' || github.event_name == 'schedule'
     needs: generate_build_matrix
     name: py${{ matrix.python-version }} torch${{ matrix.torch-version }} v${{ matrix.version }}
     runs-on: ubuntu-latest
