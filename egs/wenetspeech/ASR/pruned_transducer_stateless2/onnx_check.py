@@ -214,7 +214,11 @@ def test_joiner(
             projected_decoder_out,
             project_input=False,
         )
-        assert torch.allclose(joiner_out, torch_joiner_out, atol=1e-5), (
+        # ONNX Runtime and PyTorch can accumulate FP32 rounding errors
+        # differently in the joiner's output projection. Allow small absolute
+        # differences in logits close to zero, where relative tolerance has
+        # little effect.
+        assert torch.allclose(joiner_out, torch_joiner_out, atol=1e-4), (
             (joiner_out - torch_joiner_out).abs().max()
         )
 
