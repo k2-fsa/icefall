@@ -9,7 +9,7 @@
 
 set -e
 
-mkdir ~/tmp/download
+mkdir -p ~/tmp/download
 cd egs/librispeech/ASR
 ln -s ~/tmp/download .
 cd download

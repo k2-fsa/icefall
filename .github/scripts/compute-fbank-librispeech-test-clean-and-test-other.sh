@@ -9,7 +9,7 @@ set -e
 export PYTHONPATH=$PWD:$PYTHONPATH
 echo $PYTHONPATH
 
-mkdir ~/tmp/fbank-libri
+mkdir -p ~/tmp/fbank-libri
 cd egs/librispeech/ASR
 mkdir -p data
 cd data
