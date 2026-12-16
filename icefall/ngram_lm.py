@@ -141,7 +141,8 @@ class NgramLm:
 
 class NgramLmStateCost:
     def __init__(self, ngram_lm: NgramLm, state_cost: Optional[dict] = None):
-        assert ngram_lm.lm.start == 0, ngram_lm.lm.start
+        start = ngram_lm.lm.start
+        assert start >= 0, start
         self.ngram_lm = ngram_lm
         if state_cost is not None:
             self.state_cost = state_cost
@@ -149,7 +150,7 @@ class NgramLmStateCost:
             self.state_cost = defaultdict(lambda: float("inf"))
 
             # At the very beginning, we are at the start state with cost 0
-            self.state_cost[0] = 0.0
+            self.state_cost[start] = 0.0
 
     def forward_one_step(self, label: int) -> "NgramLmStateCost":
         state_cost = defaultdict(lambda: float("inf"))
