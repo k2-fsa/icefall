@@ -76,8 +76,8 @@ from typing import Dict, List, Optional, Tuple
 import k2
 import numpy as np
 import onnxruntime as ort
-import torch
 import soundfile as sf
+import torch
 from kaldifeat import FbankOptions, OnlineFbank, OnlineFeature
 
 
@@ -388,7 +388,7 @@ def read_sound_files(
     """
     ans = []
     for f in filenames:
-        data, sample_rate = sf.read(f, dtype='float32')
+        data, sample_rate = sf.read(f, dtype="float32")
 
         if len(data.shape) == 1:
 
@@ -450,7 +450,7 @@ def greedy_search(
 
     if decoder_out is None:
         assert hyp is None, hyp
-        hyp = [blank_id] * context_size
+        hyp = [-1] * (context_size - 1) + [blank_id]
         decoder_input = torch.tensor([hyp], dtype=torch.int64)
         decoder_out = model.run_decoder(decoder_input)
     else:
