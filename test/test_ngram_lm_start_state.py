@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-pytest.importorskip("kaldifst")
+kaldifst = pytest.importorskip("kaldifst")
 
 from icefall.ngram_lm import NgramLm, NgramLmStateCost  # noqa: E402
 
@@ -28,3 +28,19 @@ def test_arcs_to_state_zero_are_followed(tmp_path):
 
     state_cost = NgramLmStateCost(lm).forward_one_step(1).forward_one_step(2)
     assert math.isclose(state_cost.lm_score, -(1.61181 + 1.38155), rel_tol=1e-5)
+
+
+def test_binary_lm_starts_at_its_declared_state(tmp_path):
+    # The same label has different costs at the start and after the first step.
+    fst = kaldifst.compile(
+        "1 0 1 1 0.25\n0 0 1 1 2.5\n0 0\n", keep_state_numbering=True
+    )
+    filename = str(tmp_path / "nonzero-start.fst")
+    fst.write(filename)
+    lm = NgramLm(filename, backoff_id=2, is_binary=True)
+
+    initial = NgramLmStateCost(lm)
+    assert initial.state_cost == {1: 0.0}
+    first = initial.forward_one_step(1)
+    assert first.state_cost == {0: 0.25}
+    assert first.forward_one_step(1).lm_score == -2.75
