@@ -158,13 +158,19 @@ class TensorDiagnostic(object):
         """
         if class_name is not None:
             self.class_name = class_name
-        if isinstance(x, Tuple):
+        if isinstance(x, tuple):
+            if len(x) == 0:
+                return
             x = x[0]
         if not isinstance(x, Tensor):
             return
         if x.numel() == 0:  # for empty tensor
             return
-        x = x.detach().clone()
+        x = x.detach()
+        if x.dtype != torch.float64:
+            x = x.to(dtype=torch.float32)
+        else:
+            x = x.clone()
         if x.ndim == 0:
             x = x.unsqueeze(0)
         ndim = x.ndim
@@ -289,7 +295,7 @@ class TensorDiagnostic(object):
 
                 if stats_type in ["rms", "stddev"]:
                     # we stored the square; after aggregation we need to take sqrt.
-                    stats = stats.sqrt()
+                    stats = stats.clamp(min=0.0).sqrt()
 
                 ans_dict[dim][stats_type] = stats
 
@@ -340,7 +346,6 @@ class TensorDiagnostic(object):
                     f"module={self.name},{maybe_class_name} dim={dim}, size={size_str}, {stats_type} {ans}"
                 )
         return ans_dict
-
 
 
 class ModelDiagnostic(object):
@@ -427,6 +432,7 @@ def attach_diagnostics(
             if isinstance(_output, Tensor) and _output.dtype in (
                 torch.float32,
                 torch.float16,
+                torch.bfloat16,
                 torch.float64,
             ):
                 _model_diagnostic[f"{_name}.output"].accumulate(
@@ -437,6 +443,7 @@ def attach_diagnostics(
                     if isinstance(o, Tensor) and o.dtype in (
                         torch.float32,
                         torch.float16,
+                        torch.bfloat16,
                         torch.float64,
                     ):
                         _model_diagnostic[f"{_name}.output[{i}]"].accumulate(
@@ -449,6 +456,7 @@ def attach_diagnostics(
             if isinstance(_output, Tensor) and _output.dtype in (
                 torch.float32,
                 torch.float16,
+                torch.bfloat16,
                 torch.float64,
             ):
                 _model_diagnostic[f"{_name}.grad"].accumulate(
@@ -459,6 +467,7 @@ def attach_diagnostics(
                     if isinstance(o, Tensor) and o.dtype in (
                         torch.float32,
                         torch.float16,
+                        torch.bfloat16,
                         torch.float64,
                     ):
                         _model_diagnostic[f"{_name}.grad[{i}]"].accumulate(
@@ -470,7 +479,6 @@ def attach_diagnostics(
             module.register_full_backward_hook(backward_hook)
         else:
             module.register_backward_hook(backward_hook)
-
 
     for name, parameter in model.named_parameters():
 
