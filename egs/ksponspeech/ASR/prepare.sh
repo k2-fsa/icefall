@@ -146,10 +146,8 @@ if [ $stage -le 5 ] && [ $stop_stage -ge 5 ]; then
         
         if [ ! -f $lang_dir/transcript_words.txt ]; then
             log "Generate data for BPE training"
-            files=$(
-                find "$data/fbank" -name "ksponspeech_cuts_*.jsonl.gz"
-            )
-            gunzip -c ${files} | awk -F '"' '{print $30}' > $lang_dir/transcript_words.txt
+            gunzip -c "$data/fbank/ksponspeech_cuts_train.jsonl.gz" | \
+                awk -F '"' '{print $30}' > $lang_dir/transcript_words.txt
         fi
         
         if [ ! -f $lang_dir/bpe.model ]; then
