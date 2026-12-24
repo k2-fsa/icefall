@@ -295,6 +295,15 @@ class NgramCounts:
                                 1.0 - sum_z1_f_z
                             )
                         else:
+                            # Every word with a non-zero backoff probability
+                            # has been seen after a_, so there is nothing to
+                            # back off to. Like srilm ("BOW denominator ...
+                            # is zero; scaling probabilities to sum to 1"),
+                            # give the discounted mass back to the seen words
+                            # so that P(. | a_) still sums to 1.
+                            if 0 < sum_z1_f_a_z < 1:
+                                for u in a_counts_for_hist.word_to_count.keys():
+                                    a_counts_for_hist.word_to_f[u] /= sum_z1_f_a_z
                             counts_for_hist.word_to_bow[w] = None
 
     def print_raw_counts(self, info_string):
