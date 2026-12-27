@@ -5,7 +5,6 @@ from unittest.mock import Mock
 import jit_pretrained_streaming as streaming
 import pytest
 import torch
-from kaldifeat import num_frames
 
 
 @pytest.mark.parametrize(
@@ -21,23 +20,10 @@ from kaldifeat import num_frames
     ],
 )
 def test_streaming_tail(monkeypatch, chunk_size, samples, starts):
-    # Count frames with the recipe's own options. Use frame indices as features
-    # so that we can check the stride and right context without a checkpoint.
-    fbank = streaming.create_streaming_feature_extractor(16000)
-    opts = fbank.opts.frame_opts
-    seen = 0
-
-    def accept_waveform(sampling_rate, waveform):
-        nonlocal seen
-        seen += waveform.numel()
-        stream.num_frames_ready = num_frames(seen, opts, flush=False)
-
-    def input_finished():
-        stream.num_frames_ready = num_frames(seen, opts)
-
-    stream = Mock(opts=fbank.opts, accept_waveform=accept_waveform)
-    stream.input_finished = input_finished
-    stream.get_frame = lambda i: torch.tensor([[i]])
+    # Let the real filterbank decide when a window is ready. Use frame
+    # indices as the features to check the stride and right context.
+    stream = streaming.create_streaming_feature_extractor(16000)
+    monkeypatch.setattr(stream, "get_frame", lambda i: torch.tensor([[i]]))
     model = Mock()
     model.encoder.chunk_size = chunk_size
     model.encoder.pad_length = 13
@@ -52,7 +38,7 @@ def test_streaming_tail(monkeypatch, chunk_size, samples, starts):
     )
     monkeypatch.setattr(streaming, "greedy_search", lambda *a, **kw: ([], None))
     monkeypatch.setattr(
-        streaming, "read_sound_files", lambda **kw: [torch.empty(samples)]
+        streaming, "read_sound_files", lambda **kw: [torch.zeros(samples)]
     )
     streaming.main()
 
