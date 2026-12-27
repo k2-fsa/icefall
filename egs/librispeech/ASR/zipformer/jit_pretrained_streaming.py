@@ -43,9 +43,9 @@ import logging
 from typing import List, Optional
 
 import k2
-import torch
 import soundfile as sf
-from kaldifeat import FbankOptions, OnlineFbank, OnlineFeature
+import torch
+from kaldifeat import FbankOptions, OnlineFbank, OnlineFeature, num_frames
 
 
 def get_parser():
@@ -99,7 +99,7 @@ def read_sound_files(
     """
     ans = []
     for f in filenames:
-        data, sample_rate = sf.read(f, dtype='float32')
+        data, sample_rate = sf.read(f, dtype="float32")
 
         if len(data.shape) == 1:
 
@@ -217,11 +217,20 @@ def main():
 
     states = encoder.get_init_states(device=device)
 
-    tail_padding = torch.zeros(int(0.3 * args.sample_rate), dtype=torch.float32)
+    frame_opts = online_fbank.opts.frame_opts
+    input_frames = num_frames(wave_samples.numel(), frame_opts)
+    if input_frames == 0:
+        logging.info("No frames to decode")
+        return
 
+    # Complete the last chunk and supply its right context. With snip_edges
+    # disabled, each full frame shift adds one frame after input_finished().
+    tail_frames = (-input_frames) % chunk_length + encoder.pad_length
+    frame_shift = int(frame_opts.samp_freq * frame_opts.frame_shift_ms / 1000)
+    tail_padding = wave_samples.new_zeros(tail_frames * frame_shift)
     wave_samples = torch.cat([wave_samples, tail_padding])
 
-    chunk = int(0.25 * args.sample_rate)  # 0.2 second
+    chunk = int(0.25 * args.sample_rate)  # 0.25 second
     num_processed_frames = 0
 
     hyp = None
@@ -237,6 +246,9 @@ def main():
             sampling_rate=args.sample_rate,
             waveform=samples,
         )
+        if end == wave_samples.numel():
+            online_fbank.input_finished()
+
         while online_fbank.num_frames_ready - num_processed_frames >= T:
             frames = []
             for i in range(T):
@@ -265,12 +277,13 @@ def main():
     logging.info("Decoding Done")
 
 
-torch.set_num_threads(4)
-torch.set_num_interop_threads(1)
-torch._C._jit_set_profiling_executor(False)
-torch._C._jit_set_profiling_mode(False)
-torch._C._set_graph_executor_optimize(False)
 if __name__ == "__main__":
+    torch.set_num_threads(4)
+    torch.set_num_interop_threads(1)
+    torch._C._jit_set_profiling_executor(False)
+    torch._C._jit_set_profiling_mode(False)
+    torch._C._set_graph_executor_optimize(False)
+
     formatter = "%(asctime)s %(levelname)s [%(filename)s:%(lineno)d] %(message)s"
 
     logging.basicConfig(format=formatter, level=logging.INFO)
