@@ -69,6 +69,9 @@ class VariableCombinedLRScheduler(object):
 
         self.epoch = -1
         self.batch = -1
+        # Added to the batch index passed to set_batch(); nonzero only in an epoch
+        # that was resumed from a checkpoint saved in the middle of it.
+        self.batch_offset = 0
 
     def state_dict(self):
         """Returns the state of the scheduler as a :class:`dict`.
@@ -113,16 +116,25 @@ class VariableCombinedLRScheduler(object):
         """ Sets the batch index within the epoch, with zero-based counting (not that this matters much)
         ."""
         # set the within-epoch batch index.
-        self.batch = batch
+        self.batch = batch + self.batch_offset
         self._set_lrs()
 
     def set_epoch(self, epoch: int):
         """ Sets the epoch with one-based counting, so the first epoch is 1; the epoch should not exceed the num_epochs used
          in the constructor. """
         assert epoch > 0 and epoch <= len(self.batches_per_epoch)  # Epoch numbers are assumed to be be 1-based indexes.
-        if epoch == self.epoch + 1 and self.batch > 0 and self.epoch > 0:
-            self.adjust_factor = self.batches_per_epoch[self.epoch-1] / self.batch
-            logging.info(f"Setting self.adjust_factor = {self.adjust_factor} = expected/observed batches {self.batches_per_epoch[self.epoch-1]}/{self.batch} on epoch {self.epoch}")
+        if epoch == self.epoch and self.batch >= 0:
+            # We are resuming from a checkpoint saved in the middle of this epoch
+            # (e.g. --start-batch).  The restored sampler continues after batch
+            # self.batch, but the training loop counts batches from 0 again, so
+            # offset them; otherwise the progress jumps back and the batch count
+            # used for adjust_factor below only covers the resumed part of the epoch.
+            self.batch_offset = self.batch + 1
+        else:
+            self.batch_offset = 0
+            if epoch == self.epoch + 1 and self.batch > 0 and self.epoch > 0:
+                self.adjust_factor = self.batches_per_epoch[self.epoch-1] / self.batch
+                logging.info(f"Setting self.adjust_factor = {self.adjust_factor} = expected/observed batches {self.batches_per_epoch[self.epoch-1]}/{self.batch} on epoch {self.epoch}")
 
         self.epoch = epoch
         self.past_batches = sum(self.batches_per_epoch[:epoch-1], start=0)
