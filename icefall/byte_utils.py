@@ -294,19 +294,10 @@ def byte_decode(x: str) -> str:
 
 def smart_byte_decode(x: str) -> str:
     output = byte_decode(x)
-    if output == "":
-        # DP the best recovery (max valid chars) if it's broken
-        n_bytes = len(x)
-        f = [0 for _ in range(n_bytes + 1)]
-        pt = [0 for _ in range(n_bytes + 1)]
-        for i in range(1, n_bytes + 1):
-            f[i], pt[i] = f[i - 1], i - 1
-            for j in range(1, min(4, i) + 1):
-                if f[i - j] + 1 > f[i] and len(byte_decode(x[i - j : i])) > 0:
-                    f[i], pt[i] = f[i - j] + 1, i - j
-        cur_pt = n_bytes
-        while cur_pt > 0:
-            if f[cur_pt] == f[pt[cur_pt]] + 1:
-                output = byte_decode(x[pt[cur_pt] : cur_pt]) + output
-            cur_pt = pt[cur_pt]
-    return output
+    if output or not x:
+        return output
+
+    # Valid UTF-8 characters cannot overlap. Keep an invalid byte at each
+    # unmapped symbol so fragments on either side cannot form a new character.
+    raw = bytes(BCHAR_TO_BYTE.get(bc, 0xFF) for bc in x)
+    return raw.decode("utf-8", errors="ignore")
