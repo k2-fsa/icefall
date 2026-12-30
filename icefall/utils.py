@@ -747,11 +747,10 @@ def write_error_stats(
     ERR = "*"
 
     if compute_CER:
-        for i, res in enumerate(results):
-            cut_id, ref, hyp = res
-            ref = list("".join(ref))
-            hyp = list("".join(hyp))
-            results[i] = (cut_id, ref, hyp)
+        results = [
+            (cut_id, list("".join(ref)), list("".join(hyp)))
+            for cut_id, ref, hyp in results
+        ]
 
     for cut_id, ref, hyp in results:
         ali = kaldialign.align(ref, hyp, ERR, sclite_mode=sclite_mode)

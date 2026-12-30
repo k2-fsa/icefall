@@ -16,6 +16,8 @@
 # limitations under the License.
 
 
+from io import StringIO
+
 import k2
 import pytest
 import torch
@@ -28,7 +30,18 @@ from icefall.utils import (
     encode_supervisions,
     get_texts,
     make_pad_mask,
+    write_error_stats,
 )
+
+
+def test_cer_preserves_word_transcripts():
+    results = [("utt", ["GOOD", "DAY"], ["GOOD", "DAYS"])]
+    cer = write_error_stats(
+        StringIO(), "test", results, enable_log=False, compute_CER=True
+    )
+    assert cer == 14.29
+    assert results == [("utt", ["GOOD", "DAY"], ["GOOD", "DAYS"])]
+    assert write_error_stats(StringIO(), "test", results, enable_log=False) == 50.0
 
 
 @pytest.fixture
