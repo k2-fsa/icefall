@@ -255,7 +255,12 @@ if __name__ == "__main__":
 
     state = None
 
-    score, state = Scorer.score_token(x, x_lens, state)
+    if params.lm_type == "rnn":
+        step_lens = torch.ones(x.size(0), dtype=torch.int64, device=device)
+        for t in range(x.size(1)):
+            score, state = Scorer.score_token(x[:, t : t + 1], step_lens, state)
+    else:
+        score, state = Scorer.score_token(x, x_lens, state)
     print(score.shape)
     print(score[0])
     print(score[1])

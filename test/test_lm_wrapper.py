@@ -170,14 +170,29 @@ def test_lm_scorer_score_token(tmp_path: Path, lm_type: str):
 
     x = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64)
     x_lens = torch.tensor([3, 3], dtype=torch.int64)
-    score, state = scorer.score_token(x, x_lens)
+
+    with torch.no_grad():
+        if lm_type == "rnn":
+            step_lens = torch.ones(x.size(0), dtype=torch.int64)
+            state = None
+            for t in range(x.size(1)):
+                score, state = scorer.score_token(x[:, t : t + 1], step_lens, state)
+            emb = scorer.lm.input_embedding(x)
+            rnn_out, expected_state = scorer.lm.rnn(emb)
+            expected_score = scorer.lm.output_linear(rnn_out)[:, -1].log_softmax(-1)
+            assert isinstance(state, tuple) and len(state) == 2
+            assert torch.allclose(score, expected_score, atol=1e-5)
+            assert torch.allclose(state[0], expected_state[0], atol=1e-5)
+            assert torch.allclose(state[1], expected_state[1], atol=1e-5)
+        else:
+            score, state = scorer.score_token(x, x_lens)
+            logits = scorer.lm.forward(x, x, x_lens, return_logits=True)
+            expected_score = logits[torch.arange(2), x_lens - 1, :].log_softmax(-1)
+            assert state is None
+            assert torch.allclose(score, expected_score, atol=1e-5)
 
     assert score.shape == (2, 16)
     assert torch.allclose(score.exp().sum(dim=-1), torch.ones(2), atol=1e-5)
-    if lm_type == "rnn":
-        assert isinstance(state, tuple) and len(state) == 2
-    else:
-        assert state is None
 
 
 def test_add_arguments_does_not_conflict_with_caller_lm_type():
@@ -237,7 +252,36 @@ def test_main_entrypoint(
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
+    calls = []
+    model_cls = RnnLmModel if lm_type == "rnn" else TransformerLM
+    orig_score_token = model_cls.score_token
+
+    def _recording_score_token(self, x, x_lens, state=None):
+        score, next_state = orig_score_token(self, x, x_lens, state)
+        calls.append((x.detach().clone(), x_lens.detach().clone(), state, next_state))
+        return score, next_state
+
+    monkeypatch.setattr(model_cls, "score_token", _recording_score_token)
+
     runpy.run_path(str(lm_wrapper_path), run_name="__main__")
 
     captured = capsys.readouterr()
     assert f"torch.Size([2, {vocab_size}])" in captured.out
+    expected_tokens = torch.tensor(
+        [[1, 4, 19, 256, 77], [1, 4, 19, 256, 77]], dtype=torch.int64
+    )
+    if lm_type == "rnn":
+        assert len(calls) == 5
+        prev_state = None
+        for t, (step_x, step_lens, in_state, out_state) in enumerate(calls):
+            assert torch.equal(step_x, expected_tokens[:, t : t + 1])
+            assert torch.equal(step_lens, torch.tensor([1, 1], dtype=torch.int64))
+            assert in_state is prev_state
+            prev_state = out_state
+    else:
+        assert len(calls) == 1
+        full_x, full_lens, in_state, out_state = calls[0]
+        assert torch.equal(full_x, expected_tokens)
+        assert torch.equal(full_lens, torch.tensor([5, 5], dtype=torch.int64))
+        assert in_state is None
+        assert out_state is None
