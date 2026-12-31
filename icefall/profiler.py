@@ -93,6 +93,7 @@ class FlopsProfiler(object):
         if self.started and self.func_patched:
             _reload_functionals()
             _reload_tensor_methods()
+            module_flop_count.clear()
             self.func_patched = False
 
         def remove_profile_attrs(module):
@@ -323,7 +324,7 @@ def _batch_norm_flops_compute(
     has_affine = weight is not None
     if training:
         # estimation
-        return input.numel() * (5 if has_affine else 4), 0
+        return input.numel() * (5 if has_affine else 4)
     flops = input.numel() * (2 if has_affine else 1)
     return flops
 
@@ -369,19 +370,27 @@ def _instance_norm_flops_compute(
 
 def _upsample_flops_compute(input, **kwargs):
     size = kwargs.get("size", None)
+    batch_channels = int(_prod(input.shape[:2]))
+    spatial_shape = input.shape[2:]
+    num_spatial_dims = len(spatial_shape)
     if size is not None:
-        if isinstance(size, tuple) or isinstance(size, list):
-            return int(_prod(size)), 0
+        if isinstance(size, (tuple, list)):
+            assert len(size) == num_spatial_dims
+            output_spatial_dims = [int(d) for d in size]
         else:
-            return int(size), 0
+            output_spatial_dims = [int(size)] * num_spatial_dims
+        return batch_channels * int(_prod(output_spatial_dims))
     scale_factor = kwargs.get("scale_factor", None)
     assert scale_factor is not None, "either size or scale_factor should be defined"
-    flops = input.numel()
-    if isinstance(scale_factor, tuple) and len(scale_factor) == len(input):
-        flops * int(_prod(scale_factor))
+    if isinstance(scale_factor, (tuple, list)):
+        assert len(scale_factor) == num_spatial_dims
+        scales = scale_factor
     else:
-        flops * scale_factor ** len(input)
-    return flops
+        scales = (scale_factor,) * num_spatial_dims
+    output_spatial_dims = [
+        int(dim * scale) for dim, scale in zip(spatial_shape, scales)
+    ]
+    return batch_channels * int(_prod(output_spatial_dims))
 
 
 def _softmax_flops_compute(input, dim=None, _stacklevel=3, dtype=None):
@@ -455,12 +464,10 @@ def _tensor_addmm_flops_compute(self, mat1, mat2, *, beta=1, alpha=1, out=None):
 
 
 def _mul_flops_compute(input, other, *, out=None):
-    print("mul")
     return _elementwise_flops_compute(input, other)
 
 
 def _add_flops_compute(input, other, *, alpha=1, out=None):
-    print("add")
     return _elementwise_flops_compute(input, other)
 
 
@@ -665,7 +672,7 @@ def _reload_tensor_methods():
     torch.Tensor.matmul = old_functions[torch.Tensor.matmul.__str__]
     torch.mm = old_functions[torch.mm.__str__]
     torch.Tensor.mm = old_functions[torch.Tensor.mm.__str__]
-    torch.bmm = old_functions[torch.matmul.__str__]
+    torch.bmm = old_functions[torch.bmm.__str__]
     torch.Tensor.bmm = old_functions[torch.Tensor.bmm.__str__]
     torch.addmm = old_functions[torch.addmm.__str__]
     torch.Tensor.addmm = old_functions[torch.Tensor.addmm.__str__]
@@ -679,6 +686,8 @@ def _reload_tensor_methods():
     torch.einsum = old_functions[torch.einsum.__str__]
 
     torch.baddbmm = old_functions[torch.baddbmm.__str__]
+
+    torch.tanh = old_functions[torch.tanh.__str__]
 
     torch.Tensor.softmax = old_functions[torch.Tensor.softmax.__str__]
 
@@ -895,13 +904,12 @@ def get_model_profile(
     assert len(args) > 0, "input args must be specified"
 
     prof.start_profile(ignore_list=ignore_modules)
-
-    _ = model(*args)
-
-    flops = prof.get_total_flops()
-    params = prof.get_total_params()
-
-    prof.end_profile()
+    try:
+        _ = model(*args)
+        flops = prof.get_total_flops()
+        params = prof.get_total_params()
+    finally:
+        prof.end_profile()
     if as_string:
         return (
             number_to_string(flops),
