@@ -799,7 +799,7 @@ def write_error_stats(
     print("", file=f)
     print("PER-UTT DETAILS: corr or (ref->hyp)  ", file=f)
     for cut_id, ref, hyp in results:
-        ali = kaldialign.align(ref, hyp, ERR)
+        ali = kaldialign.align(ref, hyp, ERR, sclite_mode=sclite_mode)
         combine_successive_errors = True
         if combine_successive_errors:
             ali = [[[x], [y]] for x, y in ali]
