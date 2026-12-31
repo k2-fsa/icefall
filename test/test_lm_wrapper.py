@@ -163,7 +163,12 @@ def test_lm_scorer_averages_single_epoch_zero(tmp_path: Path, lm_type: str):
 @pytest.mark.parametrize("lm_type", ["rnn", "transformer"])
 def test_lm_scorer_score_token(tmp_path: Path, lm_type: str):
     params = _make_params(tmp_path, lm_epoch=0, lm_avg=1, vocab_size=16)
-    _save_epoch_checkpoints(tmp_path, lm_type, params, {0: 0.25})
+    torch.manual_seed(0)
+    model = _build_model(lm_type, params)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn_like(p) * 0.2)
+    save_checkpoint(tmp_path / "epoch-0.pt", model)
 
     scorer = LmScorer(lm_type=lm_type, params=params, device=torch.device("cpu"))
     scorer.eval()
@@ -179,16 +184,21 @@ def test_lm_scorer_score_token(tmp_path: Path, lm_type: str):
                 score, state = scorer.score_token(x[:, t : t + 1], step_lens, state)
             emb = scorer.lm.input_embedding(x)
             rnn_out, expected_state = scorer.lm.rnn(emb)
-            expected_score = scorer.lm.output_linear(rnn_out)[:, -1].log_softmax(-1)
+            logits = scorer.lm.output_linear(rnn_out)
+            first_score = logits[:, 0].log_softmax(-1)
+            expected_score = logits[:, -1].log_softmax(-1)
             assert isinstance(state, tuple) and len(state) == 2
+            assert not torch.allclose(score, first_score, atol=1e-5)
             assert torch.allclose(score, expected_score, atol=1e-5)
             assert torch.allclose(state[0], expected_state[0], atol=1e-5)
             assert torch.allclose(state[1], expected_state[1], atol=1e-5)
         else:
             score, state = scorer.score_token(x, x_lens)
             logits = scorer.lm.forward(x, x, x_lens, return_logits=True)
+            first_score = logits[:, 0, :].log_softmax(-1)
             expected_score = logits[torch.arange(2), x_lens - 1, :].log_softmax(-1)
             assert state is None
+            assert not torch.allclose(score, first_score, atol=1e-5)
             assert torch.allclose(score, expected_score, atol=1e-5)
 
     assert score.shape == (2, 16)
