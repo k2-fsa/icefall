@@ -175,7 +175,7 @@ class LmScorer(torch.nn.Module):
                 start = params.lm_epoch - params.lm_avg + 1
                 filenames = []
                 for i in range(start, params.lm_epoch + 1):
-                    if start >= 0:
+                    if i >= 0:
                         filenames.append(f"{params.lm_exp_dir}/epoch-{i}.pt")
                 logging.info(f"averaging {filenames}")
                 model.to(device)
@@ -202,7 +202,7 @@ class LmScorer(torch.nn.Module):
                 start = params.lm_epoch - params.lm_avg + 1
                 filenames = []
                 for i in range(start, params.lm_epoch + 1):
-                    if start >= 0:
+                    if i >= 0:
                         filenames.append(f"{params.lm_exp_dir}/epoch-{i}.pt")
                 logging.info(f"averaging {filenames}")
                 model.to(device)
@@ -226,6 +226,13 @@ class LmScorer(torch.nn.Module):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--lm-type",
+        type=str,
+        default="rnn",
+        choices=["rnn", "transformer"],
+        help="Type of NN LM",
+    )
     LmScorer.add_arguments(parser)
     args = parser.parse_args()
 
@@ -236,7 +243,7 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         device = torch.device("cuda", 0)
 
-    Scorer = LmScorer(params=params, device=device)
+    Scorer = LmScorer(lm_type=params.lm_type, params=params, device=device)
     Scorer.eval()
 
     x = (
@@ -248,7 +255,12 @@ if __name__ == "__main__":
 
     state = None
 
-    score, state = Scorer.score(x, x_lens)
+    if params.lm_type == "rnn":
+        step_lens = torch.ones(x.size(0), dtype=torch.int64, device=device)
+        for t in range(x.size(1)):
+            score, state = Scorer.score_token(x[:, t : t + 1], step_lens, state)
+    else:
+        score, state = Scorer.score_token(x, x_lens, state)
     print(score.shape)
     print(score[0])
     print(score[1])
