@@ -73,8 +73,8 @@ from typing import List, Tuple
 import k2
 import kaldifeat
 import onnxruntime as ort
-import torch
 import soundfile as sf
+import torch
 from torch.nn.utils.rnn import pad_sequence
 
 
@@ -261,7 +261,7 @@ def read_sound_files(
     """
     ans = []
     for f in filenames:
-        data, sample_rate = sf.read(f, dtype='float32')
+        data, sample_rate = sf.read(f, dtype="float32")
 
         if len(data.shape) == 1:
 
@@ -311,7 +311,7 @@ def greedy_search(
     assert N == batch_size_list[0], (N, batch_size_list)
 
     context_size = model.context_size
-    hyps = [[blank_id] * context_size for _ in range(N)]
+    hyps = [[-1] * (context_size - 1) + [blank_id] for _ in range(N)]
 
     decoder_input = torch.tensor(
         hyps,
