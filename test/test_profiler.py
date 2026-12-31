@@ -164,15 +164,30 @@ def test_upsample_flops_compute_size_returns_int():
     x = torch.randn(1, 2, 2, 2)
     flops_tuple = _upsample_flops_compute(x, size=(4, 5))
     assert type(flops_tuple) is int
-    assert flops_tuple == 20
+    assert flops_tuple == 40
 
     flops_list = _upsample_flops_compute(x, size=[4, 5])
     assert type(flops_list) is int
-    assert flops_list == 20
+    assert flops_list == 40
 
     flops_int = _upsample_flops_compute(torch.randn(1, 2, 2), size=8)
     assert type(flops_int) is int
-    assert flops_int == 8
+    assert flops_int == 16
+
+    # Tuple size, scalar size, and equivalent scale_factor must all match.
+    x_2d = torch.randn(2, 3, 2, 2)
+    assert _upsample_flops_compute(x_2d, size=(4, 4)) == 96
+    assert _upsample_flops_compute(x_2d, size=4) == 96
+    assert _upsample_flops_compute(x_2d, scale_factor=2) == 96
+
+    # 1D and 3D spatial shapes.
+    x_1d = torch.randn(2, 3, 4)
+    assert _upsample_flops_compute(x_1d, size=8) == 48
+    assert _upsample_flops_compute(x_1d, size=(8,)) == 48
+
+    x_3d = torch.randn(2, 3, 2, 2, 2)
+    assert _upsample_flops_compute(x_3d, size=4) == 384
+    assert _upsample_flops_compute(x_3d, size=(4, 4, 4)) == 384
 
     class _InterpSize(nn.Module):
         def forward(self, inp):
@@ -180,7 +195,7 @@ def test_upsample_flops_compute_size_returns_int():
 
     flops, _ = get_model_profile(_InterpSize(), args=(x,), as_string=False)
     assert type(flops) is int
-    assert flops == 20
+    assert flops == F.interpolate(x, size=(4, 5)).numel() == 40
 
 
 def test_upsample_flops_compute_scale_factor():
@@ -205,16 +220,47 @@ def test_upsample_flops_compute_scale_factor():
     assert type(flops_list) is int
     assert flops_list == 24
 
-    # Fractional scale_factor multiplies before converting to int.
+    # Each scaled spatial dim is truncated to int individually before multiplying,
+    # matching PyTorch's ATen upsample output-size calculation.
     x_frac = torch.randn(1, 1, 4, 4)
     assert _upsample_flops_compute(x_frac, scale_factor=(1.5, 1.5)) == 36
     assert type(_upsample_flops_compute(x_frac, scale_factor=(1.5, 1.5))) is int
     assert _upsample_flops_compute(x_frac, scale_factor=1.5) == 36
     assert type(_upsample_flops_compute(x_frac, scale_factor=1.5)) is int
 
-    # 3D (1 spatial dim) and 5D (3 spatial dims).
-    assert _upsample_flops_compute(torch.randn(2, 3, 4), scale_factor=2) == 48
-    assert _upsample_flops_compute(torch.randn(2, 3, 4, 4, 4), scale_factor=2) == 3072
+    x_trunc = torch.randn(1, 1, 3, 3)
+    assert _upsample_flops_compute(x_trunc, scale_factor=1.1) == 9
+    assert _upsample_flops_compute(x_trunc, scale_factor=(1.5, 1.5)) == 16
+    assert (
+        _upsample_flops_compute(x_trunc, scale_factor=1.1)
+        == F.interpolate(x_trunc, scale_factor=1.1).numel()
+    )
+    assert (
+        _upsample_flops_compute(x_trunc, scale_factor=(1.5, 1.5))
+        == F.interpolate(x_trunc, scale_factor=(1.5, 1.5)).numel()
+    )
+
+    x_rect = torch.randn(1, 1, 3, 4)
+    assert (
+        _upsample_flops_compute(x_rect, scale_factor=(1.5, 1.2))
+        == F.interpolate(x_rect, scale_factor=(1.5, 1.2)).numel()
+        == 16
+    )
+
+    # 1D and 3D spatial shapes (integer and non-integer scaling).
+    x_1d = torch.randn(2, 3, 4)
+    assert _upsample_flops_compute(x_1d, scale_factor=2) == 48
+    assert _upsample_flops_compute(x_1d, scale_factor=1.5) == 36
+
+    x_3d_big = torch.randn(2, 3, 4, 4, 4)
+    assert _upsample_flops_compute(x_3d_big, scale_factor=2) == 3072
+
+    x_3d = torch.randn(2, 3, 2, 2, 2)
+    assert (
+        _upsample_flops_compute(x_3d, scale_factor=(1.5, 2.0, 1.5))
+        == F.interpolate(x_3d, scale_factor=(1.5, 2.0, 1.5)).numel()
+        == 216
+    )
 
     class _InterpScale(nn.Module):
         def __init__(self, scale_factor):

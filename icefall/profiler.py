@@ -370,20 +370,27 @@ def _instance_norm_flops_compute(
 
 def _upsample_flops_compute(input, **kwargs):
     size = kwargs.get("size", None)
+    batch_channels = int(_prod(input.shape[:2]))
+    spatial_shape = input.shape[2:]
+    num_spatial_dims = len(spatial_shape)
     if size is not None:
-        if isinstance(size, tuple) or isinstance(size, list):
-            return int(_prod(size))
+        if isinstance(size, (tuple, list)):
+            assert len(size) == num_spatial_dims
+            output_spatial_dims = [int(d) for d in size]
         else:
-            return int(size)
+            output_spatial_dims = [int(size)] * num_spatial_dims
+        return batch_channels * int(_prod(output_spatial_dims))
     scale_factor = kwargs.get("scale_factor", None)
     assert scale_factor is not None, "either size or scale_factor should be defined"
-    flops = input.numel()
-    spatial_dims = input.ndim - 2
-    if isinstance(scale_factor, (tuple, list)) and len(scale_factor) == spatial_dims:
-        flops = int(flops * _prod(scale_factor))
+    if isinstance(scale_factor, (tuple, list)):
+        assert len(scale_factor) == num_spatial_dims
+        scales = scale_factor
     else:
-        flops = int(flops * (scale_factor**spatial_dims))
-    return flops
+        scales = (scale_factor,) * num_spatial_dims
+    output_spatial_dims = [
+        int(dim * scale) for dim, scale in zip(spatial_shape, scales)
+    ]
+    return batch_channels * int(_prod(output_spatial_dims))
 
 
 def _softmax_flops_compute(input, dim=None, _stacklevel=3, dtype=None):
