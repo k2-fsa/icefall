@@ -153,7 +153,12 @@ class ContextGraph:
                         output = None
                         break
                 node.output = output
-                node.output_score += 0 if output is None else output.output_score
+                # A later phrase can raise a shared prefix's token score
+                # without visiting its descendants. Use the final prefix sum.
+                node.node_score = current_node.node_score + node.token_score
+                node.output_score = node.node_score if node.is_end else 0
+                if output is not None:
+                    node.output_score += output.output_score
                 queue.append(node)
 
     def build(
@@ -300,26 +305,11 @@ class ContextGraph:
         # The matched node of current step, will only return the node with
         # longest phrase if there are multiple phrases matches this step.
         # None if no matched phrase.
-        matched_node = (
-            node if node.is_end else (node.output if node.output is not None else None)
-        )
-        if not strict_mode and node.output_score != 0:
-            # output_score != 0 means at least on phrase matched
-            assert matched_node is not None
-            output_score = (
-                node.node_score
-                if node.is_end
-                else (
-                    node.node_score if node.output is None else node.output.node_score
-                )
-            )
-            return (score + output_score - node.node_score, self.root, matched_node)
-        assert (node.output_score != 0 and matched_node is not None) or (
-            node.output_score == 0 and matched_node is None
-        ), (
-            node.output_score,
-            matched_node,
-        )
+        # A match can score zero when token bonuses cancel each other out.
+        matched_node = node if node.is_end else node.output
+        if not strict_mode and matched_node is not None:
+            score += matched_node.node_score - node.node_score
+            return (score, self.root, matched_node)
         return (score + node.output_score, node, matched_node)
 
     def is_matched(self, state: ContextState) -> Tuple[bool, ContextState]:
